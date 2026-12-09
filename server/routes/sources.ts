@@ -20,6 +20,7 @@ import { requireUser, type SessionUser } from '../security/auth.js';
 import { isTimeline, LOCAL_PROVIDER, type ListRow } from '../services/lists.js';
 import { mirrorView } from '../services/mirrors.js';
 import { autoOrder, buildTimelines, entryReleaseDates, type TimelineSummary } from '../services/timeline.js';
+import { autoRequestView, pauseList, resumeList, setAutoRequest } from '../janitor/watchlists.js';
 import { syncList, type TraktListRef } from '../sync/lists.js';
 import { triggerJob } from '../sync/scheduler.js';
 
@@ -64,6 +65,8 @@ export function listView(ctx: AppContext, l: ListRow, summary?: TimelineSummary)
     summary: summary ?? null,
     /** Shown in Jellyfin as a collection or a private playlist (kept up to date by the plugin). */
     jellyfin: mirrorView(ctx, l),
+    /** Automatic requesting (with the Janitor on); null when the server does not offer it. */
+    autoRequest: ctx.config.janitor ? { enabled: l.auto_request === 1, paused: l.auto_request_paused_at !== null, pausedAt: l.auto_request_paused_at, error: l.auto_request_error } : null,
     createdAt: l.created_at,
   };
 }
@@ -566,11 +569,14 @@ export async function sourceRoutes(app: FastifyInstance, { ctx, users, quickConn
         description: z.string().trim().max(2000).nullable().optional(),
         autoSync: z.boolean().optional(),
         display: z.enum(['auto', 'grid', 'timeline']).optional(),
+        /** Requests the entry being watched and the next one on its own (Janitor). */
+        autoRequest: z.boolean().optional(),
       }),
       req.body,
     );
     const l = ctx.lists.getOwned(id, u.id);
     if (!l) throw new ApiError(404, 'not_found', 'List not found.');
+    if (body.autoRequest !== undefined && body.autoRequest !== (l.auto_request === 1)) await setAutoRequest(ctx, l, u, body.autoRequest);
     if (body.name) ctx.lists.rename(id, body.name);
     if (body.description !== undefined) {
       if (l.provider !== LOCAL_PROVIDER) throw new ApiError(400, 'not_editable', 'Only lists created in JellyWatcher have an editable description.');
@@ -579,6 +585,40 @@ export async function sourceRoutes(app: FastifyInstance, { ctx, users, quickConn
     if (body.autoSync !== undefined) ctx.lists.setAutoSync(id, body.autoSync);
     if (body.display) ctx.lists.setDisplay(id, body.display);
     return { list: listView(ctx, ctx.lists.get(id)!) };
+  });
+
+  // ---- Automatic requesting (Janitor) ---------------------------------------------------
+  const autoList = (u: SessionUser, id: number) => {
+    if (!ctx.config.janitor) throw new ApiError(404, 'not_found', 'Automatic requesting is not available on this server.');
+    const l = ctx.lists.getOwned(id, u.id);
+    if (!l) throw new ApiError(404, 'not_found', 'List not found.');
+    return l;
+  };
+
+  /** What automatic requesting keeps requested now: the entry being watched and what comes next. */
+  app.get('/lists/:id/auto-request', async (req) => {
+    const u = requireUser(req);
+    const { id } = parse(IdParam, req.params);
+    return autoRequestView(ctx, autoList(u, id), u);
+  });
+
+  /** Pauses requesting; optionally deletes what the list requested ahead (and the entry being watched). */
+  app.post('/lists/:id/auto-request/pause', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
+    const u = requireUser(req);
+    const { id } = parse(IdParam, req.params);
+    const body = parse(z.object({ delete: z.enum(['none', 'next', 'current_and_next']).default('none') }), req.body ?? {});
+    const l = autoList(u, id);
+    const result = await pauseList(ctx, l, u, body.delete);
+    if (result.deleted.length) ctx.activity.add(u.id, 'list_paused', `Paused “${l.name}” and deleted ${result.deleted.map((d) => d.label).join(', ')}.`);
+    return { result, autoRequest: autoRequestView(ctx, ctx.lists.get(id)!, u) };
+  });
+
+  /** Resumes requesting: the entry being watched and the next one are requested again. */
+  app.post('/lists/:id/auto-request/resume', async (req) => {
+    const u = requireUser(req);
+    const { id } = parse(IdParam, req.params);
+    await resumeList(ctx, autoList(u, id));
+    return { autoRequest: autoRequestView(ctx, ctx.lists.get(id)!, u) };
   });
 
   /** Shows the list in Jellyfin as a collection or a private playlist, or stops (the plugin then deletes it). */

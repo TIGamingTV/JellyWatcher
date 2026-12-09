@@ -105,6 +105,15 @@ export const NEXT_SEASON_LABEL = 'Monitor the next season';
 /** Log label of an administrator's "Delete now" (not a step). */
 export const DELETE_NOW_LABEL = 'Delete now';
 
+/** Log label of a watchlist's automatic request (not a step). */
+export const AUTO_REQUEST_LABEL = 'Request from a watchlist';
+
+/** Log label of what pausing a watchlist deleted (not a step). */
+export const LIST_PAUSE_LABEL = 'Watchlist paused';
+
+/** What pausing a watchlist with automatic requesting deletes: nothing, what comes next, or also what is being watched. */
+export type ListPauseDelete = 'none' | 'next' | 'current_and_next';
+
 export const GATE_LABEL: Record<'series_ended' | 'no_files_left', string> = {
   series_ended: 'the show has ended in Sonarr',
   no_files_left: 'no episode files are left (specials aside)',

@@ -4,6 +4,7 @@ export type ActivityKind =
   | 'list_imported'
   | 'list_created'
   | 'list_synced'
+  | 'list_paused'
   | 'marked_watched'
   | 'request_submitted'
   | 'request_approved'

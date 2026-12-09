@@ -12,11 +12,14 @@ import { JanitorStore, type CandidateContext, type CandidateRow } from '../janit
 import { requireAdmin } from '../security/auth.js';
 import { posterUrl } from '../services/cards.js';
 import { triggerJob } from '../sync/scheduler.js';
-import { DELETE_NOW_LABEL, DESTRUCTIVE_STEPS, NEXT_SEASON_LABEL, STEP_LABEL, templateRule, unitLabel, type CandidateState, type JanitorRule } from '../../shared/janitor.js';
+import { AUTO_REQUEST_LABEL, DELETE_NOW_LABEL, DESTRUCTIVE_STEPS, LIST_PAUSE_LABEL, NEXT_SEASON_LABEL, STEP_LABEL, templateRule, unitLabel, type CandidateState, type JanitorRule } from '../../shared/janitor.js';
 
 /** Janitor administration. Registered only with JW_JANITOR on; every route needs an administrator. */
 
 const STATES = ['waiting', 'awaiting_approval', 'running', 'done', 'failed'] as const;
+
+/** Log entries that are not steps of a rule. */
+const LOG_LABEL: Record<string, string> = { next_season: NEXT_SEASON_LABEL, delete_now: DELETE_NOW_LABEL, auto_request: AUTO_REQUEST_LABEL, list_pause: LIST_PAUSE_LABEL };
 
 function titleInfo(ctx: AppContext, titleId: number) {
   const t = ctx.db.prepare('SELECT id, title, year, media_type, poster_path FROM titles WHERE id = ?').get(titleId) as
@@ -368,7 +371,7 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
         season: r.season,
         label: unitLabel(r.title, r.season),
         step: r.step,
-        stepLabel: r.step === 'next_season' ? NEXT_SEASON_LABEL : r.step === 'delete_now' ? DELETE_NOW_LABEL : ((STEP_LABEL as Record<string, string>)[r.step] ?? r.step),
+        stepLabel: LOG_LABEL[r.step] ?? (STEP_LABEL as Record<string, string>)[r.step] ?? r.step,
         outcome: r.outcome,
         message: r.message,
         freedBytes: r.freed_bytes,

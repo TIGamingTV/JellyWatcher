@@ -112,6 +112,7 @@ export function createMocks() {
     haNotifications: [],
   };
   const QC_SECRET = 'qc-secret-0001';
+  let nextRequestId = 100;
 
   const jellyfinItems = [
     { Id: HEAT_JF, Name: 'Heat', ServerId: 'srv1', Type: 'Movie', ProductionYear: 1995, ProviderIds: { Tmdb: '949', Imdb: 'tt0113277' }, ImageTags: { Primary: 'p1' }, DateCreated: '2026-10-01T00:00:00Z', RunTimeTicks: 170 * 600_000_000 },
@@ -128,6 +129,7 @@ export function createMocks() {
       'movie:11524': { id: 11524, title: 'Thief', releaseDate: '1981-03-27', posterPath: '/thief.jpg', genres: [{ id: 80, name: 'Crime' }] },
       'movie:438631': { id: 438631, title: 'Dune', releaseDate: '2021-09-15', posterPath: '/dune.jpg', genres: [] },
       'movie:841': { id: 841, title: 'Dune', releaseDate: '1984-12-14', posterPath: '/dune84.jpg', genres: [] },
+      'movie:603': { id: 603, title: 'The Matrix', releaseDate: '1999-03-30', posterPath: '/matrix.jpg', genres: [] },
       'tv:95396': { id: 95396, name: 'Severance', firstAirDate: '2022-02-18', posterPath: '/sev.jpg', genres: [{ id: 18, name: 'Drama' }], seasons: [{ seasonNumber: 0, name: 'Specials' }, { seasonNumber: 1, name: 'Season 1', episodeCount: 9 }, { seasonNumber: 2, name: 'Season 2', episodeCount: 10 }] },
     };
     const d = known[`${type}:${id}`];
@@ -257,13 +259,16 @@ export function createMocks() {
       }
       if (p === '/request' && method === 'POST') {
         const key = `${body.mediaType}:${body.mediaId}`;
-        if (state.seerrRequests.some((r) => `${r.media.mediaType}:${r.media.tmdbId}` === key && r.status !== 3)) return json({ message: 'Request for this media already exists.' }, 409);
+        // Shows: separate requests for different seasons are fine; overlapping ones are duplicates.
+        const asked: number[] = Array.isArray(body.seasons) ? body.seasons : [];
+        const overlaps = (r: MockState['seerrRequests'][number]) => body.mediaType !== 'tv' || !asked.length || !r.seasons.length || r.seasons.some((x) => asked.includes(x.seasonNumber));
+        if (state.seerrRequests.some((r) => `${r.media.mediaType}:${r.media.tmdbId}` === key && r.status !== 3 && overlaps(r))) return json({ message: 'Request for this media already exists.' }, 409);
         const apiUser = Number(headers.get('x-api-user') ?? 1);
         const autoApprove = apiUser === 1;
         const media = state.seerrMedia.get(key) ?? { id: state.seerrMedia.size + 1, tmdbId: body.mediaId, mediaType: body.mediaType, status: autoApprove ? 3 : 2 };
         state.seerrMedia.set(key, media);
         const req = {
-          id: state.seerrRequests.length + 100,
+          id: nextRequestId++,
           status: autoApprove ? 2 : 1,
           is4k: false,
           media,

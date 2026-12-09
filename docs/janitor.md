@@ -110,11 +110,63 @@ anything after the requested seasons or those seasons are gone from Jellyfin and
 changes JellyWatcher's bookkeeping (Sonarr is not touched), so it happens in dry run too. Seasons a
 request has moved past and that are gone from Jellyfin are no longer listed in the preview.
 
+Seasons a [watchlist requested on its own](#watchlists-that-request-ahead) are left to that list: it
+decides what comes next, so this option neither monitors nor catches up after them.
+
 It happens once per season and is logged (*Monitor the next season*). It is not a deletion: it runs in
 *Ask first* and *Automatic* mode without approval and outside the deletion window, and stops while
 the Janitor is paused. Dry runs log it once and change nothing. Only requesters with a JellyWatcher
 account count, and only requests that list seasons (a request for the whole show already covers
 every season). A title's page lists the seasons added to its requests.
+
+## Watchlists that request ahead
+
+With the Janitor on, every list (imported or your own) has an **Automatic Requesting** switch on
+its page. Each person can turn it on for their own lists; their Seerr account needs to be linked
+(Settings â€º People), and requests go out as them, so Seerr's permissions, approval and quotas apply.
+
+The list keeps **two entries requested**: the one you are watching (watched yet or not) and the
+next one. A movie is one entry, and so is each season of a show; a whole-show entry stands for its
+aired seasons (a show followed by its own seasons or episodes on the list only heads them).
+Specials, single episodes and entries that are not matched are passed over, and so is everything
+you watched or marked *Not Watching*, wherever it is on the list.
+
+| You are watching | The entry after the next one is requested |
+| --- | --- |
+| A movie | once you watched it. |
+| A season | once at most **N episodes** of it are left (and you watched one), N being *Monitor the next season* of the first turned-on *shows by season* rule that covers you (3 without one). |
+
+So with *Part 1*, *Part 2*, *Part 3*: turning it on requests parts 1 and 2; once part 1 is watched,
+part 3 is requested and the rules delete part 1 as usual, leaving parts 2 and 3. A season followed by
+a movie requests the movie once N episodes are left. Entries in Jellyfin, already requested or known
+to Seerr are not requested again. Order matters: reorder the list (or *Auto Sort*) to change what
+comes next. Requests are made when you turn it on or resume, and on every Janitor run (after each
+Jellyfin sync); problems (no permission, quota, blocklist) show on the list and in the log
+(*Request from a watchlist*). Watching progress always syncs, so a paused or late list picks up where
+you are.
+
+What the list requests is a normal Seerr request: your rules clean it up once it is watched.
+
+### Pause and resume
+
+**Pause** stops the requests and asks what should happen to what is downloaded:
+
+| Choice | Deletes |
+| --- | --- |
+| **Delete Next** | what the list requested after the entry you are watching, so you can still finish that one |
+| **Delete Current and Next** | that entry too |
+| **Delete Nothing** | nothing; the rules clean up what you watch as usual |
+
+Deleting unmonitors and deletes the season's files in Sonarr, or deletes the movie in Radarr, then
+deletes the request in Seerr (and clears the title in Seerr when no request of it is left, so it can
+be requested again right away). Only what **this list requested** is deleted, and never something
+someone else also requested, someone else has started watching, or an administrator keeps (*Keep*).
+What was not deleted is listed with the reason. Deleting is not possible while the Janitor is
+paused. Every deletion is logged (*Watchlist paused*).
+
+**Resume** requests the entry you are watching and the next one again, from wherever your progress
+is now. Turning the switch off stops requesting without deleting anything. While an administrator
+has the Janitor paused, lists request nothing.
 
 ## Steps
 
@@ -196,7 +248,8 @@ sync, when you save or turn on a rule, and with **Run Now** (also in Settings â€
    matched, kept titles, titles not in Jellyfin and incomplete seasons, then check who has watched
    them. Ready units get a cleanup; cleanups that are no longer ready are dropped unless they already
    deleted something (kept ones are dropped either way).
-3. Unless paused, monitor next seasons for requesters close to the end of one, then run every cleanup that is due: its steps until a wait, an approval, a gate that
+3. Unless paused, monitor next seasons for requesters close to the end of one, let watchlists with
+   automatic requesting request what comes next, then run every cleanup that is due: its steps until a wait, an approval, a gate that
    says stop or wait, the end, or a failure. Each cleanup and its rule are read again just before it
    runs, so a Keep, an approval, a rule change or Pause made during a run counts for the rest of it.
 4. After real deletions, sync Seerr and Jellyfin.

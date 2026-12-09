@@ -68,7 +68,7 @@ are fetched in `sync/lists.ts`. Matching, dedup, status and UI then work unchang
 | `users`, `sessions` | Local or Jellyfin-backed accounts. Sessions store `sha256(token)` and a CSRF token. |
 | `integrations` | Server-wide services. Config is JSON; secrets are AES-256-GCM encrypted. |
 | `connections` | Per-user source accounts (Trakt tokens encrypted, Letterboxd username). |
-| `lists`, `list_items` | Every imported list (with its display: auto, grid or timeline, and whether it is shown in Jellyfin) and its raw entries in list order, with season/episode numbers for partial entries, source runtimes, match status, method, confidence and candidates. |
+| `lists`, `list_items` | Every imported list (with its display: auto, grid or timeline, whether it is shown in Jellyfin, and automatic requesting: on, paused, last problem) and its raw entries in list order, with season/episode numbers for partial entries, source runtimes, match status, method, confidence and candidates. |
 | `titles` | Canonical titles, unique on `(media_type, tmdb_id)`. |
 | `match_resolutions` | Manual match decisions keyed by a source fingerprint, reused on re-import. |
 | `jellyfin_items`, `jellyfin_user_data`, `jellyfin_episodes` | Library index, per-Jellyfin-user viewing state, and episodes of listed series. |
@@ -79,6 +79,7 @@ are fetched in `sync/lists.ts`. Matching, dedup, status and UI then work unchang
 | `seerr_media`, `requests` | Mirror of Seerr media status and requests. |
 | `sync_runs`, `activity` | Job history and the Home activity feed. |
 | `janitor_rules`, `janitor_candidates`, `janitor_exclusions`, `janitor_log`, `janitor_request_seasons` | Janitor rules (match, watchers, next season and steps as JSON), seasons the Janitor added to requests, each movie/season/show moving through a rule's steps, titles kept by hand, and the audit log. Empty unless `JW_JANITOR` is on. |
+| `list_auto_requests` | Movies and seasons a list requested with automatic requesting (and the request), the only things pausing that list may delete. |
 
 ## Matching and deduplication
 
@@ -120,7 +121,8 @@ avoids loops of conflicting state. Two exceptions:
   administrator's rules say: season files, shows and movies in **Sonarr and Radarr**, and requests or
   media in **Seerr**. It only considers titles requested through Seerr, never writes to Jellyfin or
   the file system, and every action is logged. Without the variable none of its routes, jobs or
-  integrations exist.
+  integrations exist. With it, lists can also [request automatically](janitor.md#watchlists-that-request-ahead)
+  (Seerr requests as the list's owner), and pausing such a list can delete what it requested.
 
 Each status shown in the UI carries `syncedAt`, `source` and `stale`. Stale means not synced
 within 3× the interval, or the last sync failed. The UI says "Possibly outdated" instead of

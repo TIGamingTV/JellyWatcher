@@ -26,6 +26,10 @@ export interface ListRow {
   display: ListDisplay;
   /** Shown in Jellyfin through the plugin, as a collection or a private playlist. */
   jellyfin_mirror: JellyfinMirror | null;
+  /** Requests the entry being watched and the next one on its own (Janitor). */
+  auto_request: number;
+  auto_request_paused_at: string | null;
+  auto_request_error: string | null;
   created_at: string;
 }
 
