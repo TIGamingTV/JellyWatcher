@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/TIGamingTV/JellyWatcher/main/assets/jellyfin-plugin.png",
     "versions": [
       {
+        "version": "1.3.0.0",
+        "changelog": "JellyWatcher 1.3.0: https://github.com/TIGamingTV/JellyWatcher/releases/tag/v1.3.0",
+        "targetAbi": "12.0.0.0",
+        "sourceUrl": "https://github.com/TIGamingTV/JellyWatcher/releases/download/v1.3.0/jellywatcher_1.3.0.0.zip",
+        "checksum": "29bed44daa8ae61b9cc78a84020c861a",
+        "timestamp": "2026-12-09T19:34:44Z"
+      },
+      {
         "version": "1.2.5.0",
         "changelog": "JellyWatcher 1.2.5: https://github.com/TIGamingTV/JellyWatcher/releases/tag/v1.2.5",
         "targetAbi": "12.0.0.0",
