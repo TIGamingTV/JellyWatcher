@@ -9,6 +9,7 @@ import { formatBytes, formatDate, notifyAdmin, renderTemplate } from './notify.j
 import { evaluatePolicy } from './policy.js';
 import { JanitorStore, type CandidateContext, type CandidateRow, type ExclusionRow } from './store.js';
 import { arrIndex, buildUnits, findSeries, linkedPeople, personName, progressFor, type ArrSnapshot, type Unit, type UnitRequest } from './units.js';
+import { runAutoRequests } from './watchlists.js';
 
 /**
  * The Janitor: finds requests everyone needed has finished watching, then walks each through its
@@ -259,6 +260,10 @@ export interface RunStats {
   freedBytes: number;
   /** Seasons added to requests (and monitored) by the next-season option. */
   nextSeasons: number;
+  /** Movies and seasons watchlists requested on their own. */
+  autoRequests: number;
+  /** Watchlists that could not request something. */
+  autoRequestProblems?: number;
   blocked?: string;
   errors?: string[];
 }
@@ -269,7 +274,7 @@ export async function runJanitor(ctx: AppContext, opts: { now?: Date } = {}): Pr
   const store = new JanitorStore(ctx.db);
   const settings = ctx.settings.all();
   const rules = store.rules().filter((r) => r.enabled);
-  const stats: RunStats = { rules: rules.length, units: 0, eligible: 0, created: 0, cancelled: 0, steps: 0, deleted: 0, wouldDelete: 0, failed: 0, awaitingApproval: 0, freedBytes: 0, nextSeasons: 0 };
+  const stats: RunStats = { rules: rules.length, units: 0, eligible: 0, created: 0, cancelled: 0, steps: 0, deleted: 0, wouldDelete: 0, failed: 0, awaitingApproval: 0, freedBytes: 0, nextSeasons: 0, autoRequests: 0 };
   store.pruneExclusions(now);
 
   // ---- 1. Evaluate: create candidates for units that became eligible, drop those that no longer are.
@@ -333,11 +338,15 @@ export async function runJanitor(ctx: AppContext, opts: { now?: Date } = {}): Pr
     store.log({ candidateId: c.id, ruleId: c.rule_id, ruleName: rule?.name ?? store.rule(c.rule_id)?.name, titleId: c.title_id, title: ctxt.title ?? `Title ${c.title_id}`, season: c.season, step: 'cancel', outcome: 'info', message: rule ? 'No longer matches the rule.' : 'The rule was turned off.', at: nowIsoStr });
   }
 
-  // ---- 2. Next seasons for requesters close to the end of a season (not a deletion: no window or limit).
+  // ---- 2. Next seasons for requesters close to the end of a season, and watchlists that request
+  // their next entries (not deletions: no window or limit).
   if (!settings['janitor.paused']) {
     for (const { rule, unit } of nextSeasonUnits) {
       if (await nextSeason(ctx, store, rule, unit, now)) stats.nextSeasons++;
     }
+    const lists = await runAutoRequests(ctx, now);
+    stats.autoRequests = lists.requested;
+    if (lists.problems) stats.autoRequestProblems = lists.problems;
   }
 
   // ---- 3. Advance candidates that are due.
@@ -597,6 +606,11 @@ export async function runJanitor(ctx: AppContext, opts: { now?: Date } = {}): Pr
   return { status: stats.failed > 0 || arr.errors.length > 0 ? 'partial' : 'ok', stats: { ...stats } };
 }
 
+/** Requests a watchlist made with automatic requesting. */
+function listRequestIds(ctx: AppContext): Set<number> {
+  return new Set((ctx.db.prepare('SELECT request_id FROM list_auto_requests WHERE request_id IS NOT NULL').all() as { request_id: number }[]).map((r) => r.request_id));
+}
+
 /**
  * Seasons a requester moved on to before the next-season option (or the Janitor) followed them,
  * e.g. by monitoring them in Sonarr by hand: a request for season 1 while they watch season 4. For
@@ -615,6 +629,7 @@ function catchUp(ctx: AppContext, store: JanitorStore, rules: JanitorRule[], arr
     `SELECT MAX(season) AS s FROM (SELECT season FROM watched_episodes WHERE user_id = ? AND title_id = ? UNION ALL SELECT season FROM manual_watches WHERE user_id = ? AND title_id = ? AND season > 0)`,
   );
   const claimed = new Set<number>();
+  const fromLists = listRequestIds(ctx);
   let added = 0;
   // Season units only reach rules of the same kind, so only those claim titles here.
   for (const rule of seasonRules) {
@@ -626,7 +641,7 @@ function catchUp(ctx: AppContext, store: JanitorStore, rules: JanitorRule[], arr
       const present = unit.presentSeasons;
       const requests = [...new Map(list.flatMap((u) => ruleRequests(rule, u)).map((r) => [r.id, r])).values()];
       for (const r of requests) {
-        if (r.userId === null || r.seasons.length === 0) continue;
+        if (r.userId === null || r.seasons.length === 0 || fromLists.has(r.id)) continue;
         const max = Math.max(...r.seasons);
         const seasons = present.filter((s) => s > max);
         if (!seasons.length) continue;
@@ -665,7 +680,9 @@ async function nextSeason(ctx: AppContext, store: JanitorStore, rule: JanitorRul
   const triggered: { name: string; left: number; requests: UnitRequest[] }[] = [];
   // The show is already past that season (a later one is here): never bring an old one back.
   if (unit.presentSeasons.some((s) => s > next.season)) return false;
-  const requests = ruleRequests(rule, unit);
+  // Seasons a watchlist requested follow the list: it decides what comes next, not this option.
+  const fromLists = listRequestIds(ctx);
+  const requests = ruleRequests(rule, unit).filter((r) => !fromLists.has(r.id));
   const seenNext = ctx.db.prepare('SELECT 1 FROM watched_episodes WHERE user_id = ? AND title_id = ? AND season = ? LIMIT 1');
   for (const userId of new Set(requests.map((r) => r.userId).filter((id): id is number => id !== null))) {
     // Only requests listing seasons can miss one; a request for the whole show already has it. Only
@@ -721,7 +738,7 @@ function titleIds(ctx: AppContext, titleId: number) {
   return ctx.db.prepare('SELECT media_type, tmdb_id, tvdb_id FROM titles WHERE id = ?').get(titleId) as { media_type: 'movie' | 'tv'; tmdb_id: number | null; tvdb_id: number | null } | undefined;
 }
 
-async function sonarrSeries(ctx: AppContext, c: CandidateRow) {
+export async function sonarrSeries(ctx: AppContext, c: Pick<CandidateRow, 'title_id'>) {
   const sonarr = ctx.integrations.sonarr();
   if (!sonarr) throw new Error('Sonarr is not connected.');
   const t = titleIds(ctx, c.title_id);
@@ -733,7 +750,7 @@ async function sonarrSeries(ctx: AppContext, c: CandidateRow) {
   return { sonarr, series };
 }
 
-async function radarrMovie(ctx: AppContext, c: CandidateRow) {
+export async function radarrMovie(ctx: AppContext, c: Pick<CandidateRow, 'title_id'>) {
   const radarr = ctx.integrations.radarr();
   if (!radarr) throw new Error('Radarr is not connected.');
   const t = titleIds(ctx, c.title_id);
@@ -742,9 +759,9 @@ async function radarrMovie(ctx: AppContext, c: CandidateRow) {
 }
 
 /** Marks the local copies of requests as removed, so they leave the Janitor and the Requests page at once. */
-function forgetRequests(ctx: AppContext, ids: number[]) {
-  const stmt = ctx.db.prepare("UPDATE requests SET request_status = NULL, media_status = NULL, last_error = 'Removed by the Janitor after it was watched.', synced_at = ? WHERE id = ?");
-  ctx.db.transaction(() => ids.forEach((id) => stmt.run(nowIso(), id)))();
+export function forgetRequests(ctx: AppContext, ids: number[], why = 'Removed by the Janitor after it was watched.') {
+  const stmt = ctx.db.prepare('UPDATE requests SET request_status = NULL, media_status = NULL, last_error = ?, synced_at = ? WHERE id = ?');
+  ctx.db.transaction(() => ids.forEach((id) => stmt.run(why, nowIso(), id)))();
 }
 
 async function execute(ctx: AppContext, step: JanitorStep, c: CandidateRow): Promise<StepResult> {

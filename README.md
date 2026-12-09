@@ -110,7 +110,9 @@ The database is backed up to `data/backups/` and migrated automatically on start
   editor per rule (waits, Home Assistant notifications, approvals, conditions, deletions) deletes
   watched seasons, shows and movies in Sonarr and Radarr and the request in Seerr, once the
   requester, the people watching along, or anyone you choose have finished. Dry run, approvals,
-  per-title *Keep*, a deletion window and a full log keep it safe. See [docs/janitor.md](docs/janitor.md).
+  per-title *Keep*, a deletion window and a full log keep it safe. With it, any list can **request
+  automatically**: what you are watching and the next entry stay requested, and the list pauses
+  with or without deleting what it downloaded. See [docs/janitor.md](docs/janitor.md).
 - **Homelab-friendly:** one container, SQLite with automatic backups, non-root and read-only,
   encrypted credentials, health check, optional webhooks. Works on phones, tablets and desktops.
 

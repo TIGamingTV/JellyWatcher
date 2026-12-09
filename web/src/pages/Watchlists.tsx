@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, NavLink, Navigate, Route, Routes, useNavigate, useParams, useSearchParams } from 'react-router';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { AlertTriangle, ArrowDownUp, CalendarClock, Copy, ExternalLink, ListPlus, ListVideo, Pencil, Plus, RotateCcw, Search, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { AlertTriangle, ArrowDownUp, CalendarClock, Copy, ExternalLink, ListPlus, ListVideo, Pause, Pencil, Play, Plus, RotateCcw, Search, Trash2, Upload, Wand2, WandSparkles, X } from 'lucide-react';
 import { del, errorText, get, patch, post, put, qs } from '../lib/api';
 import { useToast, useUser } from '../lib/session';
-import type { JellyfinMirrorMode, ListView, Timeline, TimelineEntry, TitleCard, UploadSource } from '../lib/types';
+import type { AutoRequestItem, AutoRequestPlan, JellyfinMirrorMode, ListPauseDelete, ListPauseResult, ListView, Timeline, TimelineEntry, TitleCard, UploadSource } from '../lib/types';
 import { MIRROR_HINT, MIRROR_INTRO, MIRROR_OPTIONS, mirrorStatus } from '../lib/mirror';
-import { LIST_KIND_LABEL, PROVIDER_NAME, duration, plural } from '../lib/format';
+import { LIST_KIND_LABEL, PROVIDER_NAME, bytes, duration, plural } from '../lib/format';
 import { Banner, CenterLoading, ConfirmSheet, EmptyState, ErrorState, PageHeader, PosterSkeletons, ProviderMark, SearchField, Segmented, Sheet, Spinner, SyncButton, Time, Toggle } from '../components/ui';
 import { PosterGrid, PosterImage } from '../components/Poster';
 import { AddListSheet, UploadBox, useInvalidateLists } from '../components/AddList';
@@ -276,6 +276,7 @@ function ListsOverview() {
                           {syncLine(l)} {l.lastSyncedAt && !l.editable && <Time iso={l.lastSyncedAt} />}
                           {l.customOrder && ' · Your order'}
                           {l.canSync && !l.autoSync && ' · Manual'}
+                          {l.autoRequest?.enabled && (l.autoRequest.paused ? ' · Requesting paused' : ' · Requests automatically')}
                         </>
                       )}
                     </div>
@@ -443,6 +444,7 @@ function ListDetail() {
           </button>
         </div>
         {services.jellyfinPlugin && <JellyfinSetting list={l} linked={Boolean(user.jellyfin)} onChange={(mode) => setMirror(mode)} />}
+        {l.autoRequest && services.seerr && <AutoRequestSetting list={l} />}
         {upload && (
           <p className="footnote secondary" style={{ marginTop: 10, marginBottom: 0 }}>
             This list was imported from a file, so it updates when you upload a newer export (or add the list by its link, where {PROVIDER_NAME[l.provider]} allows it). Duplicate it to add titles yourself.
@@ -543,6 +545,211 @@ function JellyfinSetting({ list, linked, onChange }: { list: ListView; linked: b
         </p>
       )}
     </div>
+  );
+}
+
+/**
+ * Automatic requesting: keeps the entry being watched and the next one requested in Seerr; the
+ * Janitor deletes what was watched. Pause stops it (optionally deleting what was requested ahead).
+ */
+function AutoRequestSetting({ list }: { list: ListView }) {
+  const toast = useToast();
+  const invalidate = useInvalidateLists();
+  const ar = list.autoRequest!;
+  const plan = useQuery({ queryKey: ['lists', list.id, 'auto-request'], queryFn: () => get<AutoRequestPlan>(`/lists/${list.id}/auto-request`) });
+  const [busy, setBusy] = useState(false);
+  const [pausing, setPausing] = useState(false);
+  const p = plan.data;
+
+  const act = async (fn: () => Promise<unknown>, done: string) => {
+    setBusy(true);
+    try {
+      await fn();
+      toast('success', done);
+    } catch (err) {
+      toast('error', errorText(err));
+    } finally {
+      setBusy(false);
+      invalidate();
+    }
+  };
+  const toggle = (on: boolean) => act(() => patch(`/lists/${list.id}`, { autoRequest: on }), on ? 'Automatic requesting is on.' : 'Automatic requesting is off.');
+  const resume = () => act(() => post(`/lists/${list.id}/auto-request/resume`), `Resumed “${list.name}”. What you are watching and what comes next are requested again.`);
+
+  return (
+    <div style={{ marginTop: 16 }}>
+      <div className="inline" style={{ gap: 12 }}>
+        <span className="subhead" style={{ fontWeight: 600 }}>
+          <WandSparkles size={15} aria-hidden style={{ verticalAlign: '-2px', marginRight: 6 }} />
+          Automatic Requesting
+        </span>
+        <Toggle checked={ar.enabled} onChange={toggle} label="Automatic requesting" disabled={busy || (!ar.enabled && p?.seerrLinked === false)} />
+        {ar.enabled && ar.paused && <span className="pill pill-orange">Paused</span>}
+        <span className="spacer" />
+        {ar.enabled &&
+          (ar.paused ? (
+            <button className="btn btn-small" onClick={resume} disabled={busy}>
+              {busy ? <Spinner /> : <Play size={14} aria-hidden />} Resume
+            </button>
+          ) : (
+            <button className="btn btn-small btn-gray" onClick={() => setPausing(true)} disabled={busy || !p}>
+              <Pause size={14} aria-hidden /> Pause
+            </button>
+          ))}
+      </div>
+      <p className="footnote secondary" style={{ marginTop: 6, marginBottom: 0 }}>
+        Keeps what you are watching and the next entry requested in Seerr; each season of a show counts as one entry. The entry after that is requested once you have watched a movie, or once you have{' '}
+        {p ? plural(p.episodesLeft, 'episode') : 'a few episodes'} of a season left{p?.ruleName ? ` (the Janitor rule “${p.ruleName}”)` : ''}. The Janitor deletes what you watched.
+      </p>
+      {p && !p.seerrLinked && !ar.enabled && <p className="footnote" style={{ marginTop: 4, marginBottom: 0 }}>Your account needs to be linked to a Seerr user first (an administrator can do this in Settings › People).</p>}
+      {ar.enabled && ar.paused && ar.pausedAt && (
+        <p className="footnote" style={{ marginTop: 4, marginBottom: 0 }}>
+          Paused <Time iso={ar.pausedAt} />. Your progress keeps syncing; Resume requests what you are watching and what comes next.
+        </p>
+      )}
+      {ar.enabled && p?.janitorPaused && <p className="footnote" style={{ marginTop: 4, marginBottom: 0, color: 'var(--orange)' }}>An administrator paused the Janitor, so nothing is requested or deleted for now.</p>}
+      {ar.enabled && ar.error && !ar.paused && (
+        <div style={{ marginTop: 10 }}>
+          <Banner kind="warn" title="Something could not be requested">
+            {ar.error}
+          </Banner>
+        </div>
+      )}
+      {p && (p.current || p.finished) && <AutoRequestQueue plan={p} active={ar.enabled && !ar.paused} />}
+      {pausing && p && <PauseSheet list={list} plan={p} onClose={() => setPausing(false)} />}
+    </div>
+  );
+}
+
+const ITEM_STATE: Record<AutoRequestItem['state'], { label: string; cls: string }> = {
+  in_library: { label: 'In Jellyfin', cls: 'pill-green' },
+  requested: { label: 'Requested', cls: 'pill-blue' },
+  to_request: { label: 'Not requested', cls: '' },
+};
+
+function AutoRequestQueue({ plan, active }: { plan: AutoRequestPlan; active: boolean }) {
+  if (!plan.current) {
+    return (
+      <p className="footnote secondary" style={{ marginTop: 10, marginBottom: 0 }}>
+        You have watched everything on this list. Entries added later are requested as they come up.
+      </p>
+    );
+  }
+  const rows = [{ role: 'Now', item: plan.current }, ...plan.next.map((item) => ({ role: 'Next', item }))];
+  return (
+    <div className="group" style={{ marginTop: 10, background: 'var(--surface-2)' }} aria-label="Kept requested">
+      {rows.map(({ role, item }) => (
+        <div key={`${item.titleId}-${item.season}`} className="row" style={{ minHeight: 0, padding: '8px 12px' }}>
+          <div className="thumb" style={{ width: 30 }}>
+            <PosterImage src={item.posterUrl} alt="" fallback="" />
+          </div>
+          <div className="row-main">
+            <div className="row-title">{item.label}</div>
+            <div className="row-sub">
+              {role}
+              {item.waitingForDetails
+                ? ' · waiting for its season details'
+                : item.left !== null && item.left > 0 && item.season !== null && role === 'Now'
+                  ? ` · ${plural(item.left, 'episode')} left${item.nearlyDone ? ', so the list moves on' : ''}`
+                  : ''}
+            </div>
+          </div>
+          <span className={`pill ${ITEM_STATE[item.state].cls}`}>{item.state === 'to_request' && active ? 'Requested on the next run' : ITEM_STATE[item.state].label}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const PAUSE_OPTIONS: { value: ListPauseDelete; label: string; detail: (p: AutoRequestPlan) => string }[] = [
+  { value: 'next', label: 'Delete Next', detail: (p) => `Keep ${p.current?.label ?? 'what you are watching'} to finish it; delete what was requested after it.` },
+  { value: 'current_and_next', label: 'Delete Current and Next', detail: (p) => `Delete ${p.current?.label ?? 'what you are watching'} and what was requested after it.` },
+  { value: 'none', label: 'Delete Nothing', detail: () => 'Everything downloaded stays; the Janitor cleans it up once you have watched it.' },
+];
+
+/** Pausing a list: what should happen to what is downloaded for it. */
+function PauseSheet({ list, plan, onClose }: { list: ListView; plan: AutoRequestPlan; onClose: () => void }) {
+  const [what, setWhat] = useState<ListPauseDelete>('next');
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<ListPauseResult | null>(null);
+  const toast = useToast();
+  const invalidate = useInvalidateLists();
+  const ahead = plan.next.filter((n) => n.byList).map((n) => n.label);
+  const run = async () => {
+    setBusy(true);
+    try {
+      const r = await post<{ result: ListPauseResult }>(`/lists/${list.id}/auto-request/pause`, { delete: what });
+      invalidate();
+      if (r.result.kept.length) setResult(r.result);
+      else {
+        toast('success', r.result.deleted.length ? `Paused “${list.name}”. Deleted ${r.result.deleted.map((d) => d.label).join(', ')}${r.result.freedBytes ? ` (${bytes(r.result.freedBytes)} freed)` : ''}.` : `Paused “${list.name}”.`);
+        onClose();
+      }
+    } catch (err) {
+      toast('error', errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (result) {
+    return (
+      <Sheet open onClose={onClose} title={`Paused “${list.name}”`} footer={<button className="btn btn-primary" onClick={onClose}>Done</button>}>
+        <div className="stack">
+          {result.deleted.length > 0 && (
+            <p className="subhead" style={{ margin: 0 }}>
+              Deleted {result.deleted.map((d) => d.label).join(', ')}
+              {result.freedBytes ? ` (${bytes(result.freedBytes)} freed)` : ''}.
+            </p>
+          )}
+          <Banner kind="info" title="Not deleted">
+            {result.kept.map((k) => (
+              <div key={k.label}>
+                <strong>{k.label}</strong>: {k.reason}
+              </div>
+            ))}
+          </Banner>
+        </div>
+      </Sheet>
+    );
+  }
+  return (
+    <Sheet
+      open
+      onClose={onClose}
+      title={`Pause “${list.name}”?`}
+      footer={
+        <>
+          <button className="btn btn-gray" onClick={onClose}>
+            Cancel
+          </button>
+          <button className={`btn ${what === 'none' ? 'btn-primary' : 'btn-destructive'}`} onClick={run} disabled={busy}>
+            {busy && <Spinner />}
+            {what === 'none' ? 'Pause' : 'Pause and Delete'}
+          </button>
+        </>
+      }
+    >
+      <div className="stack">
+        <p className="secondary subhead" style={{ margin: 0 }}>
+          Nothing more is requested until you resume. Should what is downloaded for this list be deleted? Watch what is already here first, or free the space now.
+        </p>
+        <div className="group" role="radiogroup" aria-label="What to delete" style={{ background: 'var(--surface-2)' }}>
+          {PAUSE_OPTIONS.map((o) => (
+            <label key={o.value} className="row" style={{ cursor: 'pointer' }}>
+              <input type="radio" name="pause-delete" value={o.value} checked={what === o.value} onChange={() => setWhat(o.value)} style={{ width: 18, height: 18, accentColor: 'var(--accent-fill)' }} />
+              <div className="row-main">
+                <div className="row-title">{o.label}</div>
+                <div className="row-sub">{o.detail(plan)}</div>
+              </div>
+            </label>
+          ))}
+        </div>
+        <p className="footnote secondary" style={{ margin: 0 }}>
+          {ahead.length ? `Requested ahead by this list: ${ahead.join(', ')}. ` : 'This list has nothing requested ahead right now. '}
+          Only what this list requested is deleted, never what someone else requested, is watching or an administrator keeps. Resume requests what you are watching and the next entry again.
+        </p>
+      </div>
+    </Sheet>
   );
 }
 

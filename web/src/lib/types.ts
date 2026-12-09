@@ -85,7 +85,49 @@ export interface ListView {
   summary: TimelineSummary | null;
   /** Shown in Jellyfin through the plugin; null when not. */
   jellyfin: JellyfinMirror | null;
+  /** Automatic requesting; null when the server does not offer it (Janitor off). */
+  autoRequest: { enabled: boolean; paused: boolean; pausedAt: string | null; error: string | null } | null;
   createdAt: string;
+}
+
+export interface AutoRequestItem {
+  titleId: number;
+  season: number | null;
+  mediaType: MediaType;
+  title: string;
+  label: string;
+  posterUrl: string | null;
+  state: 'in_library' | 'requested' | 'to_request';
+  /** Requested by this list (pausing may delete it). */
+  byList: boolean;
+  /** A whole show whose seasons are not known yet. */
+  waitingForDetails: boolean;
+  left: number | null;
+  nearlyDone: boolean;
+}
+
+/** GET /lists/:id/auto-request */
+export interface AutoRequestPlan {
+  enabled: boolean;
+  paused: boolean;
+  pausedAt: string | null;
+  error: string | null;
+  episodesLeft: number;
+  ruleName: string | null;
+  janitorPaused: boolean;
+  seerrLinked: boolean;
+  current: AutoRequestItem | null;
+  next: AutoRequestItem[];
+  finished: boolean;
+  entries: number;
+}
+
+export type ListPauseDelete = 'none' | 'next' | 'current_and_next';
+
+export interface ListPauseResult {
+  deleted: { label: string; message: string }[];
+  kept: { label: string; reason: string }[];
+  freedBytes: number;
 }
 
 export type JellyfinMirrorMode = 'collection' | 'playlist';
