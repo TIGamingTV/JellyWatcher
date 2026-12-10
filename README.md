@@ -169,10 +169,12 @@ npm test         # unit and end-to-end tests against mocked services
 npm run build
 ```
 
-Releases: set `version` in `package.json` and push a matching tag (`git tag v1.4.0 && git push origin
-v1.4.0`). The [release workflow](.github/workflows/release.yml) tests, publishes the multi-arch image
-to GHCR, creates the GitHub release with the Jellyfin plugin zip and adds the plugin version to
-[`jellyfin-plugin/manifest.json`](jellyfin-plugin/manifest.json). The plugin version is the
+Releases: bump `version` in `package.json` (e.g. `1.4.0`) in a pull request; merging it into `main`
+releases it. When `main` has a version without a tag yet, the
+[release workflow](.github/workflows/release.yml) tests, publishes the multi-arch image to GHCR,
+creates the GitHub release and its tag (`v1.4.0`) with the Jellyfin plugin zip and adds the plugin
+version to [`jellyfin-plugin/manifest.json`](jellyfin-plugin/manifest.json). Pushing a matching tag
+by hand releases too. The plugin version is the
 JellyWatcher version plus `.0` (set `<Version>` in the plugin's `.csproj`; CI checks they match).
 
 ## Attribution

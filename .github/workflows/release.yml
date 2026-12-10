@@ -1,8 +1,10 @@
 name: Build and release
 
 # - Pull requests and pushes to main: test, build the image (not pushed) and the Jellyfin plugin zip.
-# - Tags v*.*.*: test, build and push the multi-arch image to GHCR, publish a GitHub release with
-#   the Jellyfin plugin zip, then add that plugin version to jellyfin-plugin/manifest.json on main.
+# - Releases: a push to main whose package.json version has no tag yet (merging a version bump), or a
+#   pushed tag v*.*.*: test, build and push the multi-arch image to GHCR, publish a GitHub release
+#   (which creates the tag) with the Jellyfin plugin zip, then add that plugin version to
+#   jellyfin-plugin/manifest.json on main.
 on:
   push:
     branches: [main]
@@ -12,12 +14,51 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  # Only pull requests: a later push to main must never cancel a release under way.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  version:
+    name: Release check
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      release: ${{ steps.v.outputs.release }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Release this version?
+        id: v
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          tag="v$version"
+          release=false
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            release=true
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            # 0: the tag exists, 2: it does not; anything else (GitHub unreachable) must not release.
+            rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/$tag" > /dev/null || rc=$?
+            case "$rc" in
+              0) echo "$tag is released already; nothing to release." ;;
+              2) echo "$tag has no tag yet: releasing it."; release=true ;;
+              *) echo "::error::Could not check whether $tag exists (git ls-remote exited with $rc)."; exit 1 ;;
+            esac
+          fi
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "release=$release"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
   test:
     name: Typecheck and test
     runs-on: ubuntu-latest
@@ -83,13 +124,13 @@ jobs:
 
   image:
     name: Docker image
-    needs: test
+    needs: [test, version]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
-      PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      PUBLISH: ${{ needs.version.outputs.release }}
     outputs:
       image: ${{ steps.name.outputs.image }}
       digest: ${{ steps.build.outputs.digest }}
@@ -117,11 +158,13 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ steps.name.outputs.image }}
-          # 1.2.3, 1.2 and latest (latest is skipped for pre-releases like v1.2.3-rc.1).
+          # Releases: 1.2.3, 1.2 and latest (only 1.2.3-rc.1 for pre-releases). Otherwise the branch or PR.
+          flavor: latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=ref,event=branch
+            type=semver,pattern={{version}},value=${{ needs.version.outputs.tag }},enable=${{ needs.version.outputs.release == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.version.outputs.tag }},enable=${{ needs.version.outputs.release == 'true' }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.release == 'true' && needs.version.outputs.prerelease == 'false' }}
+            type=ref,event=branch,enable=${{ needs.version.outputs.release != 'true' }}
             type=ref,event=pr
           labels: |
             org.opencontainers.image.title=JellyWatcher
@@ -144,8 +187,8 @@ jobs:
 
   release:
     name: GitHub release
-    needs: [image, plugin]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, image, plugin]
+    if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -162,8 +205,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ${{ needs.image.outputs.image }}
           DIGEST: ${{ needs.image.outputs.digest }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           prerelease=""
           case "$version" in *-*) prerelease="--prerelease" ;; esac
 
@@ -176,29 +220,30 @@ jobs:
 
           Platforms: \`linux/amd64\`, \`linux/arm64\` · Digest: \`${DIGEST}\`
 
-          See the [README](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/README.md#install) for setup instructions.
+          See the [README](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/README.md#install) for setup instructions.
 
           ## Jellyfin plugin (optional)
 
           In Jellyfin › Dashboard › Plugins › Repositories add
           \`https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/jellyfin-plugin/manifest.json\`
           and the File Transformation repository, then install JellyWatcher \`${version}.0\`.
-          See [the plugin guide](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/docs/jellyfin-plugin.md).
+          See [the plugin guide](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/jellyfin-plugin.md).
           The zip below is for manual installs.
           EOF
           )
 
-          gh release create "$GITHUB_REF_NAME" dist/plugin/*.zip \
-            --title "JellyWatcher $GITHUB_REF_NAME" \
+          # Creates the tag on the commit that was tested and built (a pushed tag is used as it is).
+          gh release create "$TAG" dist/plugin/*.zip \
+            --target "$GITHUB_SHA" \
+            --title "JellyWatcher $TAG" \
             --notes "$notes" \
             --generate-notes \
-            --verify-tag \
             $prerelease
 
   plugin-repository:
     name: Publish plugin to the repository manifest
-    needs: release
-    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    needs: [version, release]
+    if: needs.version.outputs.release == 'true' && needs.version.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -217,10 +262,12 @@ jobs:
           path: dist/plugin
 
       - name: Add the release to jellyfin-plugin/manifest.json
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           zip=$(ls dist/plugin/*.zip)
           name=$(basename "$zip")
-          node scripts/plugin.mjs manifest "$zip" "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${name}"
+          node scripts/plugin.mjs manifest "$zip" "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${name}"
           if git diff --quiet -- jellyfin-plugin/manifest.json; then
             echo "Manifest already up to date."
             exit 0
@@ -228,5 +275,5 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add jellyfin-plugin/manifest.json
-          git commit -m "chore(plugin): publish ${GITHUB_REF_NAME#v}.0 to the plugin repository [skip ci]"
+          git commit -m "chore(plugin): publish ${TAG#v}.0 to the plugin repository [skip ci]"
           git push origin HEAD:main
