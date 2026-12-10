@@ -55,6 +55,7 @@ async function main() {
   const app = await buildApp(ctx, { setupCode: () => (userCount() === 0 ? setupCode : null) });
   const scheduler = new Scheduler(ctx);
   if (!config.disableScheduler) scheduler.start();
+  ctx.discord.start();
 
   await app.listen({ host: config.host, port: config.port });
   log.info({ host: config.host, port: config.port }, 'listening');
@@ -65,6 +66,7 @@ async function main() {
     stopping = true;
     log.info({ signal }, 'shutting down');
     scheduler.stop();
+    ctx.discord.stop();
     const force = setTimeout(() => process.exit(1), 10_000);
     force.unref();
     try {

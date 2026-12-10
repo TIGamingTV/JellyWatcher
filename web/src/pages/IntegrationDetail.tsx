@@ -12,7 +12,7 @@ import { SERVICE_COPY } from './Integrations';
 import { QuickConnectPanel } from '../components/QuickConnect';
 
 const VALID = ['jellyfin', 'seerr', 'tmdb', 'trakt', 'letterboxd', 'imdb'];
-const JANITOR = ['sonarr', 'radarr', 'homeassistant'];
+const JANITOR = ['sonarr', 'radarr', 'homeassistant', 'discord'];
 
 export function IntegrationDetail() {
   const provider = useParams().provider ?? '';
@@ -31,6 +31,7 @@ export function IntegrationDetail() {
       {provider === 'imdb' && <SourcePage id="imdb" />}
       {(provider === 'sonarr' || provider === 'radarr') && <ArrPage provider={provider} />}
       {provider === 'homeassistant' && <HomeAssistantPage />}
+      {provider === 'discord' && <DiscordPage />}
     </>
   );
 }
@@ -623,6 +624,80 @@ function HomeAssistantPage() {
           <div className="row">
             <div className="row-main">
               <div className="row-title">Send a test notification</div>
+            </div>
+            <button className="btn btn-small" onClick={test} disabled={busy}>
+              {busy && <Spinner />}
+              Send
+            </button>
+          </div>
+        </Section>
+      )}
+    </>
+  );
+}
+
+interface DiscordStatusView {
+  ready: boolean;
+  state: 'off' | 'connecting' | 'connected' | 'error';
+  botName: string | null;
+  error: string | null;
+}
+
+function DiscordPage() {
+  const toast = useToast();
+  const q = useIntegration('discord');
+  const status = useQuery({ queryKey: ['discord-status'], queryFn: () => get<DiscordStatusView>('/admin/janitor/discord'), refetchInterval: 10_000 });
+  const [busy, setBusy] = useState(false);
+  const test = async () => {
+    setBusy(true);
+    try {
+      const r = await post<{ connected: boolean }>('/admin/janitor/discord/test');
+      toast('success', r.connected ? 'Test message posted. Press its button to check that clicks reach JellyWatcher.' : 'Test message posted, but the bot is not connected yet, so its button does not answer.');
+    } catch (err) {
+      toast('error', errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const s = status.data;
+  return (
+    <>
+      <Header provider="discord" title="Discord" subtitle="Before the Janitor deletes something, everyone in a channel of your server is told when, and can press Keep." />
+      <Section
+        title="Set up the bot"
+        footer="The bot only connects out to Discord: JellyWatcher does not have to be reachable from the internet. It asks for no privileged intents and never reads messages."
+      >
+        <div className="row">
+          <ol className="row-sub" style={{ margin: 0, paddingLeft: 18, lineHeight: 1.6 }}>
+            <li>In the Discord Developer Portal, create an application just for JellyWatcher, and on its Bot page reset and copy the token.</li>
+            <li>On the Bot page, turn off “Public Bot”; leave every privileged intent off.</li>
+            <li>Invite it to your server with only View Channel, Send Messages and Embed Links (saving below shows the invite link if the bot cannot see the channel yet).</li>
+            <li>Turn on Developer Mode in Discord, right-click the channel and copy its ID.</li>
+            <li>Then turn on “Announce upcoming deletions in Discord” in Janitor › Settings.</li>
+          </ol>
+        </div>
+      </Section>
+      <ServerForm
+        provider="discord"
+        fields={[
+          { key: 'channelId', label: 'Channel ID', placeholder: '123456789012345678', hint: 'The text channel the Janitor posts in. Buttons only work in this channel.' },
+          { key: 'botToken', label: 'Bot token', secret: true, placeholder: 'MTI…', hint: 'Stored encrypted, only ever sent to Discord and never shown again.' },
+        ]}
+        onSaved={() => setTimeout(() => void status.refetch(), 1500)}
+      />
+      {q.data?.ready && (
+        <Section title="Bot" footer="Messages only show the title and when it will be deleted: no requesters, sizes or links.">
+          <div className="row">
+            <span className={`dot ${s?.state === 'connected' ? 'dot-green' : s?.state === 'error' ? 'dot-red' : 'dot-gray'}`} aria-hidden />
+            <div className="row-main">
+              <div className="row-title">{s?.state === 'connected' ? `Connected${s.botName ? ` as ${s.botName}` : ''}` : s?.state === 'connecting' ? 'Connecting…' : s?.state === 'error' ? 'Not connected' : 'Off'}</div>
+              {s?.error && <div className="row-sub">{s.error}</div>}
+            </div>
+          </div>
+          <div className="row">
+            <div className="row-main">
+              <div className="row-title">Send a test message</div>
+              <div className="row-sub">With a button to check that clicks reach JellyWatcher.</div>
             </div>
             <button className="btn btn-small" onClick={test} disabled={busy}>
               {busy && <Spinner />}

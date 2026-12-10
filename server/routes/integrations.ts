@@ -7,6 +7,8 @@ import { normalizeServiceUrl } from '../http/client.js';
 import { ApiError, ProviderError } from '../http/errors.js';
 import { parse } from '../http/validate.js';
 import { scrub } from '../logger.js';
+import { closeAllDiscordMessages } from '../janitor/discord.js';
+import { DISCORD_PERMISSIONS, DISCORD_TEXT_CHANNELS, DiscordClient, SNOWFLAKE } from '../providers/discord.js';
 import { HomeAssistantClient } from '../providers/homeassistant.js';
 import { JellyfinClient } from '../providers/jellyfin.js';
 import { RadarrClient } from '../providers/radarr.js';
@@ -47,6 +49,10 @@ const Schemas = {
         .pipe(z.string().regex(/^[a-z0-9_]{1,100}$/, 'Enter the notify service name, e.g. mobile_app_pixel_8.')),
     }),
     secrets: z.object({ token: secret }).default({}),
+  }),
+  discord: z.object({
+    config: z.object({ channelId: z.string().trim().regex(SNOWFLAKE, 'Enter the channel ID: in Discord, turn on Developer Mode, then right-click the channel › Copy Channel ID.') }),
+    secrets: z.object({ botToken: z.string().trim().max(200).regex(/^[A-Za-z0-9._-]*$/, 'That does not look like a bot token.').optional() }).default({}),
   }),
 } as const;
 
@@ -120,6 +126,28 @@ async function testIntegration(ctx: AppContext, provider: ServerIntegration, con
         const warnings = services && !services.includes(String(config.service)) ? [`Home Assistant has no notify.${String(config.service)} service. Check Developer Tools › Actions for the right name.`] : [];
         return { ok: true, info: { notifyService: `notify.${String(config.service)}` }, warnings };
       }
+      case 'discord': {
+        if (!secrets.botToken) return { ok: false, message: 'Enter the bot token.' };
+        const c = new DiscordClient(secrets.botToken);
+        const me = await c.me();
+        const application = await c.application().catch(() => null);
+        const invite = application ? ` Invite it with https://discord.com/oauth2/authorize?client_id=${application.id}&scope=bot&permissions=${DISCORD_PERMISSIONS}` : '';
+        let channel;
+        try {
+          channel = await c.channel(String(config.channelId));
+        } catch (err) {
+          if (err instanceof ProviderError && (err.kind === 'not_found' || err.kind === 'forbidden')) {
+            return { ok: false, kind: err.kind, message: `The bot cannot see that channel. Check the channel ID, and that the bot is in the server and may view the channel.${invite}` };
+          }
+          throw err;
+        }
+        if (!channel.guild_id || !DISCORD_TEXT_CHANNELS.has(channel.type)) return { ok: false, message: 'Pick a text channel of a server.' };
+        const guilds = await c.guilds().catch(() => null);
+        const warnings: string[] = [];
+        if (application?.bot_public) warnings.push('Anyone can add this bot to their server. Turn off “Public Bot” in the Discord Developer Portal › Bot.');
+        if (guilds && guilds.length > 1) warnings.push(`The bot is in ${guilds.length} servers. Buttons only work in the channel above, but use a bot that is only for JellyWatcher.`);
+        return { ok: true, info: { bot: me.username, server: guilds?.find((g) => g.id === channel.guild_id)?.name ?? null, channel: channel.name ? `#${channel.name}` : channel.id }, warnings };
+      }
     }
   } catch (err) {
     if (err instanceof ProviderError) {
@@ -133,7 +161,9 @@ async function testIntegration(ctx: AppContext, provider: ServerIntegration, con
                 ? `${provider === 'sonarr' ? 'Sonarr' : 'Radarr'} is reachable, but it rejected the API key. Copy it from Settings › General.`
                 : provider === 'homeassistant'
                   ? 'Home Assistant rejected the token. Create a long-lived access token in your profile › Security.'
-                  : err.message;
+                  : provider === 'discord'
+                    ? 'Discord rejected the bot token. Copy it from the Discord Developer Portal › Bot › Reset Token.'
+                    : err.message;
         return { ok: false, kind: err.kind, message };
       }
       if (err.kind === 'not_found') return { ok: false, kind: err.kind, message: 'The address responded, but the API was not found. Check the URL (include any base path).' };
@@ -199,6 +229,11 @@ export async function integrationRoutes(app: FastifyInstance, { ctx }: AppDeps) 
     if (missing.length > 0) {
       throw new ApiError(400, 'secret_required', 'The server address changed. Enter the API key again to save it for the new address.');
     }
+    // Buttons only work in the configured channel: messages in the old one lose theirs first.
+    if (provider === 'discord') {
+      const before = ctx.integrations.discord();
+      if (before && ctx.integrations.discordChannel() !== body.config.channelId) await closeAllDiscordMessages(ctx, before);
+    }
     const saved = ctx.integrations.save(provider, body.config, body.secrets);
     const test = await testIntegration(ctx, provider, saved.config, saved.secrets);
     if (test.ok) {
@@ -207,6 +242,7 @@ export async function integrationRoutes(app: FastifyInstance, { ctx }: AppDeps) 
       if (provider === 'seerr') void triggerJob(ctx, 'seerr', 'event');
       if (provider === 'tmdb' || provider === 'seerr') void triggerJob(ctx, 'match', 'event');
     } else ctx.integrations.markError(provider, new Error(test.message));
+    if (provider === 'discord') void ctx.discord.refresh();
     return { integration: ctx.integrations.view(provider), test };
   });
 
@@ -233,7 +269,12 @@ export async function integrationRoutes(app: FastifyInstance, { ctx }: AppDeps) 
   app.delete('/integrations/:provider', async (req) => {
     requireAdmin(req);
     const { provider } = parse(providerParam, req.params);
+    if (provider === 'discord') {
+      const client = ctx.integrations.discord();
+      if (client) await closeAllDiscordMessages(ctx, client);
+    }
     ctx.integrations.remove(provider);
+    if (provider === 'discord') void ctx.discord.refresh();
     if (provider === 'jellyfin') {
       // Library data from a disconnected server must not be shown as current.
       ctx.db.prepare('DELETE FROM jellyfin_items').run();

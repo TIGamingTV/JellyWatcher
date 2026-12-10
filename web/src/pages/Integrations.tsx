@@ -14,6 +14,7 @@ export const SERVICE_COPY: Record<string, { name: string; role: string }> = {
   sonarr: { name: 'Sonarr', role: 'Janitor: deletes watched seasons and shows' },
   radarr: { name: 'Radarr', role: 'Janitor: deletes watched movies' },
   homeassistant: { name: 'Home Assistant', role: 'Janitor: notifications to you' },
+  discord: { name: 'Discord', role: 'Janitor: warns everyone, Keep menu' },
 };
 
 function StatusText({ v }: { v: Pick<IntegrationView, 'ready' | 'status' | 'lastOkAt'> }) {

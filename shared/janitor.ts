@@ -89,7 +89,7 @@ export const STEPS_FOR_UNIT: Record<JanitorUnit, JanitorStepType[]> = {
 
 export const STEP_LABEL: Record<JanitorStepType, string> = {
   wait: 'Wait',
-  notify: 'Notify in Home Assistant',
+  notify: 'Notify (Home Assistant, Discord)',
   approval: 'Wait for approval',
   gate: 'Continue only if…',
   sonarr_delete_season: 'Delete season in Sonarr',
@@ -118,6 +118,20 @@ export const GATE_LABEL: Record<'series_ended' | 'no_files_left', string> = {
   series_ended: 'the show has ended in Sonarr',
   no_files_left: 'no episode files are left (specials aside)',
 };
+
+/** What people can choose from when they keep something in Discord, in days. */
+export const DEFAULT_DISCORD_KEEP_OPTIONS = [3, 7, 14];
+export const MAX_DISCORD_KEEP_OPTIONS = 10;
+export const MAX_DISCORD_KEEP_DAYS = 365;
+
+/** "3 days", "1 week", "12 days", "2 weeks". */
+export function keepLabel(days: number): string {
+  if (days % 7 === 0) {
+    const w = days / 7;
+    return `${w} ${w === 1 ? 'week' : 'weeks'}`;
+  }
+  return `${days} ${days === 1 ? 'day' : 'days'}`;
+}
 
 export const DEFAULT_NOTIFY_MESSAGE = '{title} will be deleted on {date}.';
 

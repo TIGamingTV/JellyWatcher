@@ -345,7 +345,7 @@ export interface Eligibility {
   checkedAt: string;
 }
 
-export type ServerProvider = 'jellyfin' | 'seerr' | 'tmdb' | 'trakt' | 'sonarr' | 'radarr' | 'homeassistant';
+export type ServerProvider = 'jellyfin' | 'seerr' | 'tmdb' | 'trakt' | 'sonarr' | 'radarr' | 'homeassistant' | 'discord';
 
 export interface IntegrationView {
   provider: ServerProvider;

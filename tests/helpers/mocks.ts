@@ -8,6 +8,13 @@ export const SEERR = { url: 'http://seerr.test:5055', key: 'seerr-secret-key' };
 export const SONARR = { url: 'http://sonarr.test:8989', key: 'sonarr-secret-key' };
 export const RADARR = { url: 'http://radarr.test:7878', key: 'radarr-secret-key' };
 export const HA = { url: 'http://ha.test:8123', token: 'ha-long-lived-token', service: 'mobile_app_test' };
+export const DISCORD = {
+  url: 'https://discord.com',
+  token: 'MTQ0NDQ0NDQ0NDQ0NDQ0NDQ0.GxYzAb.discord-bot-token-secret-value',
+  channelId: '111111111111111111',
+  guildId: '222222222222222222',
+  appId: '444444444444444444',
+};
 export const TRAKT_PRIVATE = {
   token: 'trakt-user-token',
   list: { name: 'My Private List', privacy: 'private', item_count: 3, likes: 0, ids: { trakt: 888, slug: 'my-private-list' }, user: { username: 'me', name: 'Me', ids: { slug: 'me' } } },
@@ -57,6 +64,11 @@ export interface MockState {
   radarrDown: boolean;
   radarrCalls: { method: string; path: string }[];
   haNotifications: { service: string; title: string; message: string; data?: unknown }[];
+  /** Discord: messages by id, interaction answers, whether the bot is public, servers it is in. */
+  discordMessages: Map<string, { channelId: string; payload: any; deleted: boolean; edits: number }>;
+  discordCallbacks: { id: string; token: string; body: any }[];
+  discordPublic: boolean;
+  discordGuilds: number;
 }
 
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -110,7 +122,12 @@ export function createMocks() {
     radarrDown: false,
     radarrCalls: [],
     haNotifications: [],
+    discordMessages: new Map(),
+    discordCallbacks: [],
+    discordPublic: false,
+    discordGuilds: 1,
   };
+  let nextDiscordId = 900000000000000001n;
   const QC_SECRET = 'qc-secret-0001';
   let nextRequestId = 100;
 
@@ -415,6 +432,45 @@ export function createMocks() {
         return json([]);
       }
       return new Response('', { status: 404 });
+    }
+
+    // ---- Discord (REST API v10)
+    if (url.origin === DISCORD.url) {
+      const p = url.pathname.replace(/^\/api\/v10/, '');
+      const cb = p.match(/^\/interactions\/(\d+)\/([^/]+)\/callback$/);
+      if (cb && method === 'POST') {
+        state.discordCallbacks.push({ id: cb[1]!, token: cb[2]!, body });
+        return new Response(null, { status: 204 });
+      }
+      if (headers.get('authorization') !== `Bot ${DISCORD.token}`) return json({ message: '401: Unauthorized', code: 0 }, 401);
+      if (p === '/users/@me') return json({ id: DISCORD.appId, username: 'JellyWatcher', bot: true });
+      if (p === '/applications/@me') return json({ id: DISCORD.appId, name: 'JellyWatcher', bot_public: state.discordPublic });
+      if (p === '/users/@me/guilds') return json(Array.from({ length: state.discordGuilds }, (_, i) => ({ id: i === 0 ? DISCORD.guildId : `55555555555555555${i}`, name: i === 0 ? 'Home' : `Other ${i}` })));
+      if (p === '/gateway/bot') return json({ url: 'wss://gateway.discord.gg', shards: 1 });
+      const ch = p.match(/^\/channels\/(\d+)$/);
+      if (ch) return ch[1] === DISCORD.channelId ? json({ id: DISCORD.channelId, type: 0, name: 'media', guild_id: DISCORD.guildId }) : json({ message: 'Unknown Channel', code: 10003 }, 404);
+      const send = p.match(/^\/channels\/(\d+)\/messages$/);
+      if (send && method === 'POST') {
+        if (send[1] !== DISCORD.channelId) return json({ message: 'Missing Access', code: 50001 }, 403);
+        const id = String(nextDiscordId++);
+        state.discordMessages.set(id, { channelId: send[1]!, payload: body, deleted: false, edits: 0 });
+        return json({ id, channel_id: send[1] });
+      }
+      const msg = p.match(/^\/channels\/(\d+)\/messages\/(\d+)$/);
+      if (msg) {
+        const m = state.discordMessages.get(msg[2]!);
+        if (!m || m.deleted || m.channelId !== msg[1]) return json({ message: 'Unknown Message', code: 10008 }, 404);
+        if (method === 'PATCH') {
+          m.payload = { ...m.payload, ...body };
+          m.edits++;
+          return json({ id: msg[2], channel_id: msg[1] });
+        }
+        if (method === 'DELETE') {
+          m.deleted = true;
+          return new Response(null, { status: 204 });
+        }
+      }
+      return json({ message: '404: Not Found', code: 0 }, 404);
     }
 
     // ---- Trakt

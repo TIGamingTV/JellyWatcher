@@ -42,6 +42,7 @@ response validation (zod, tolerant of missing fields) and quirks:
 | `jellyfin.ts` | `MediaBrowser` auth header, credential verification, paginated library and user data, series episodes, images. |
 | `tmdb.ts` | Find by external id, search, details (runtime, season and episode counts, season air dates), public lists (API v4). |
 | `sonarr.ts`, `radarr.ts`, `homeassistant.ts` | Janitor only: series and movies with sizes and season statistics, season (un)monitoring and search, file, show and movie deletion; Home Assistant notifications. |
+| `discord.ts` | Janitor only: Discord REST (announcements, interaction answers). The gateway connection (`server/discord/gateway.ts`, no intents) and bot lifecycle (`server/discord/bot.ts`) receive Keep presses; `server/janitor/discord.ts` posts, validates presses and updates messages. |
 
 `services/metadata.ts` abstracts *metadata*. It uses TMDb when a token is configured, and otherwise
 Seerr's TMDb proxy, so a TMDb key is optional.

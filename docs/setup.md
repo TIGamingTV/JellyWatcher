@@ -82,6 +82,7 @@ Each service also has an optional **Browser URL** for links you click.
 | **Trakt** (optional) | Client ID + Client Secret | Create an app at trakt.tv/oauth/applications/new. The Redirect URI can be `urn:ietf:wg:oauth:2.0:oob`; device sign-in doesn't use it. |
 | **Sonarr / Radarr** (Janitor only) | Server URL + API key | Settings › General › Security › API Key. Shown only with `JW_JANITOR=true`, see [Janitor](janitor.md). |
 | **Home Assistant** (Janitor only) | Server URL + notify service + long-lived access token | Profile › Security › Long-lived access tokens; the service name from Developer Tools › Actions. |
+| **Discord** (Janitor only) | Channel ID + bot token | Discord Developer Portal › your application › Bot. See [Janitor › Discord](janitor.md#discord). |
 
 Each page has **Save and Test** (saves the values and verifies them) and **Test Without Saving**.
 Secrets are write-only: after saving, the field shows "saved", and leaving it empty keeps the

@@ -3,9 +3,11 @@ import { z } from 'zod';
 import type { AppDeps } from '../app.js';
 import type { AppContext } from '../context.js';
 import { nowIso, parseJson } from '../db/index.js';
-import { ApiError } from '../http/errors.js';
+import { ApiError, errorMessage } from '../http/errors.js';
 import { IdParam, parse } from '../http/validate.js';
+import { scrub } from '../logger.js';
 import { approvalAhead, deleteNowBlocker, previewRules } from '../janitor/engine.js';
+import { syncDiscordMessages } from '../janitor/discord.js';
 import { notifyAdmin } from '../janitor/notify.js';
 import { RuleInputSchema } from '../janitor/schema.js';
 import { JanitorStore, type CandidateContext, type CandidateRow } from '../janitor/store.js';
@@ -116,7 +118,9 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
         seerr: ctx.integrations.isReady('seerr'),
         jellyfin: ctx.integrations.isReady('jellyfin'),
         homeassistant: ctx.integrations.isReady('homeassistant'),
+        discord: ctx.integrations.isReady('discord'),
       },
+      discord: ctx.discord.status(),
       rules: { total: rules.size, enabled: [...rules.values()].filter((r) => r.enabled).length, dryRun: [...rules.values()].filter((r) => r.enabled && r.mode === 'dry_run').length },
       candidates: active,
       freedBytes: { total: store.freedBytes(), last30Days: store.freedBytes(since) },
@@ -162,6 +166,7 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
     const input = parse(RuleInputSchema, req.body);
     const rule = store.updateRule(id, input);
     if (rule.enabled) void triggerJob(ctx, 'janitor', 'event');
+    else void syncDiscordMessages(ctx);
     return { rule };
   });
 
@@ -180,6 +185,7 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
     const { id } = parse(IdParam, req.params);
     if (ctx.db.prepare("SELECT 1 FROM janitor_candidates WHERE rule_id = ? AND state = 'running'").get(id)) throw new ApiError(409, 'rule_busy', 'This rule is running right now. Try again in a moment.');
     store.deleteRule(id);
+    void syncDiscordMessages(ctx);
     return { ok: true };
   });
 
@@ -194,7 +200,9 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
   app.post('/admin/janitor/rules/:id/reset', async (req) => {
     requireAdmin(req);
     const { id } = parse(IdParam, req.params);
-    return { removed: store.resetCandidates(id) };
+    const removed = store.resetCandidates(id);
+    void syncDiscordMessages(ctx);
+    return { removed };
   });
 
   /**
@@ -290,6 +298,7 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
     store.removeCandidate(c.id);
     const ctxt = parseJson<CandidateContext>(c.context, {});
     store.log({ candidateId: c.id, ruleId: c.rule_id, ruleName: store.rule(c.rule_id)?.name, titleId: c.title_id, title: ctxt.title ?? `Title ${c.title_id}`, season: c.season, step: 'keep', outcome: 'info', message: `Kept by ${u.displayName}${body.days ? ` for ${body.days} days` : ''}.` });
+    void syncDiscordMessages(ctx);
     return { ok: true };
   });
 
@@ -313,6 +322,7 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
     const { id } = parse(IdParam, req.params);
     const c = candidateOr404(id);
     store.removeCandidate(c.id);
+    void syncDiscordMessages(ctx);
     return { ok: true };
   });
 
@@ -344,6 +354,7 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
     const stopped = ctx.db
       .prepare(`DELETE FROM janitor_candidates WHERE title_id = ? AND (? = -1 OR season = ?) AND (? IS NULL OR rule_id = ?) AND state != 'running' AND (acted = 0 OR state != 'done')`)
       .run(body.titleId, body.season, body.season, body.ruleId, body.ruleId).changes;
+    if (stopped) void syncDiscordMessages(ctx);
     return { id, stopped };
   });
 
@@ -413,5 +424,30 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
     const r = await notifyAdmin(ctx, 'JellyWatcher Janitor', 'Test notification: Janitor notifications reach you here.');
     if (!r.ok) throw new ApiError(502, 'notify_failed', r.error ?? 'The notification could not be sent.');
     return { ok: true };
+  });
+
+  // ---- Discord
+
+  app.get('/admin/janitor/discord', async (req) => {
+    requireAdmin(req);
+    return { ready: ctx.integrations.isReady('discord'), ...ctx.discord.status() };
+  });
+
+  /** Posts a test message with a button; pressing it answers only the person who pressed it. */
+  app.post('/admin/janitor/discord/test', { config: { rateLimit: { max: 5, timeWindow: '1 minute' } } }, async (req) => {
+    requireAdmin(req);
+    const client = ctx.integrations.discord();
+    const channel = ctx.integrations.discordChannel();
+    if (!client || !channel) throw new ApiError(400, 'not_configured', 'Connect Discord first.');
+    try {
+      await client.send(channel, {
+        embeds: [{ description: 'Test message from JellyWatcher: upcoming deletions show up here, with a Keep button.', color: 0x5865f2 }],
+        components: [{ type: 1, components: [{ type: 2, style: 2, label: 'Try the button', custom_id: `jw:test:${ctx.discord.testNonce()}` }] }],
+        allowed_mentions: { parse: [] },
+      });
+    } catch (err) {
+      throw new ApiError(502, 'notify_failed', `Discord did not take the message: ${scrub(errorMessage(err)).slice(0, 300)}`);
+    }
+    return { ok: true, connected: ctx.discord.status().state === 'connected' };
   });
 }

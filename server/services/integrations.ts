@@ -1,5 +1,6 @@
 import { nowIso, parseJson, type DB } from '../db/index.js';
 import { errorMessage } from '../http/errors.js';
+import { DiscordClient } from '../providers/discord.js';
 import { HomeAssistantClient } from '../providers/homeassistant.js';
 import { JellyfinClient } from '../providers/jellyfin.js';
 import { RadarrClient } from '../providers/radarr.js';
@@ -10,10 +11,10 @@ import { TraktClient } from '../providers/trakt.js';
 import type { SecretBox } from '../security/crypto.js';
 import { scrub } from '../logger.js';
 
-export type ServerIntegration = 'jellyfin' | 'seerr' | 'tmdb' | 'trakt' | 'sonarr' | 'radarr' | 'homeassistant';
-export const SERVER_INTEGRATIONS: ServerIntegration[] = ['jellyfin', 'seerr', 'tmdb', 'trakt', 'sonarr', 'radarr', 'homeassistant'];
+export type ServerIntegration = 'jellyfin' | 'seerr' | 'tmdb' | 'trakt' | 'sonarr' | 'radarr' | 'homeassistant' | 'discord';
+export const SERVER_INTEGRATIONS: ServerIntegration[] = ['jellyfin', 'seerr', 'tmdb', 'trakt', 'sonarr', 'radarr', 'homeassistant', 'discord'];
 /** Only offered when the Janitor is turned on (JW_JANITOR). */
-export const JANITOR_INTEGRATIONS: ServerIntegration[] = ['sonarr', 'radarr', 'homeassistant'];
+export const JANITOR_INTEGRATIONS: ServerIntegration[] = ['sonarr', 'radarr', 'homeassistant', 'discord'];
 /** Integrations available in this process. */
 export const activeIntegrations = (janitor: boolean): ServerIntegration[] => SERVER_INTEGRATIONS.filter((p) => janitor || !JANITOR_INTEGRATIONS.includes(p));
 
@@ -38,6 +39,7 @@ export const SECRET_FIELDS: Record<ServerIntegration, string[]> = {
   sonarr: ['apiKey'],
   radarr: ['apiKey'],
   homeassistant: ['token'],
+  discord: ['botToken'],
 };
 
 interface Row {
@@ -132,6 +134,8 @@ export class IntegrationStore {
         return Boolean(r.config.url && r.secrets.apiKey);
       case 'homeassistant':
         return Boolean(r.config.url && r.config.service && r.secrets.token);
+      case 'discord':
+        return Boolean(r.config.channelId && r.secrets.botToken);
       case 'tmdb':
         return Boolean(r.secrets.token);
       case 'trakt':
@@ -194,6 +198,17 @@ export class IntegrationStore {
     const r = this.get('homeassistant');
     if (!this.isReady('homeassistant')) return null;
     return new HomeAssistantClient(String(r.config.url), r.secrets.token!, String(r.config.service));
+  }
+
+  discord(): DiscordClient | null {
+    const r = this.get('discord');
+    if (!this.isReady('discord')) return null;
+    return new DiscordClient(r.secrets.botToken!);
+  }
+
+  /** The channel the Janitor posts in (only with Discord ready). */
+  discordChannel(): string | null {
+    return this.isReady('discord') ? String(this.get('discord').config.channelId) : null;
   }
 
   /** Public view: never includes secret values, only whether they are set. */

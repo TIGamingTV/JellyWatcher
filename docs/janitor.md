@@ -21,7 +21,9 @@ Then, as an administrator:
 1. **Integrations:** connect **Sonarr** and/or **Radarr** (URL and API key from Settings › General ›
    Security). Optionally connect **Home Assistant**: its URL, a long-lived access token (your profile
    › Security) and the notify service that reaches you, e.g. `mobile_app_pixel_8` (Developer Tools ›
-   Actions lists them as `notify.…`). **Send a test notification** checks it.
+   Actions lists them as `notify.…`). **Send a test notification** checks it. Optionally connect
+   **Discord** to warn everyone on your server and let them keep things (see
+   [Discord](#discord)).
 2. Set `JW_PUBLIC_URL` so a tapped notification opens the Janitor page.
 3. Open **Janitor › Rules** and add a rule from a template. Templates start **turned off** and in
    **dry run**.
@@ -31,8 +33,8 @@ Then, as an administrator:
 5. When the log looks right, switch the rule to **Ask first** (you approve every deletion) or
    **Automatic**.
 
-Without `JW_JANITOR`, the Janitor's page, API routes, job and the Sonarr, Radarr and Home Assistant
-integrations do not exist. Turning it off later stops everything; its rules and log stay in the
+Without `JW_JANITOR`, the Janitor's page, API routes, job and the Sonarr, Radarr, Home Assistant and
+Discord integrations do not exist. Turning it off later stops everything; its rules and log stay in the
 database for when you turn it back on.
 
 ## What it considers
@@ -176,7 +178,7 @@ same step.
 | Step | What it does |
 | --- | --- |
 | **Wait** | Days and hours. The first wait counts from when the last person needed finished watching (their last play or mark); later ones from the step before. Switching a rule from dry run to Ask first or Automatic therefore does not restart the clock. |
-| **Notify in Home Assistant** | Sends your message. Placeholders: `{title}` (with the season), `{show}`, `{date}` of the next deletion (the waits until it, added up), `{requester}`, `{size}`, `{rule}`. |
+| **Notify (Home Assistant, Discord)** | Sends your message to Home Assistant, and, with Discord announcements on, posts the title and date with a Keep menu in Discord (see [Discord](#discord)). Placeholders: `{title}` (with the season), `{show}`, `{date}` of the next deletion (the waits until it, added up), `{requester}`, `{size}`, `{rule}`. |
 | **Wait for approval** | Stops until you approve it in the Overview. |
 | **Continue only if…** | *the show has ended in Sonarr*, or *no episode files are left* (specials aside; every season the next-season option added to a request already deleted by the Janitor; and no season monitored in Sonarr with aired episodes still to download, unless the Janitor deleted it). Otherwise *stop here*, or *check again daily*. |
 | **Delete season in Sonarr** | Optionally unmonitors the season first (so Sonarr does not download it again), then deletes the season's episode files. |
@@ -268,6 +270,52 @@ With Home Assistant connected you get:
 - **deletion failed** after the last retry (*Notify when a deletion keeps failing*).
 
 A notification that cannot be sent never stops a cleanup; the log says why.
+
+## Discord
+
+With **Discord** connected and **Announce upcoming deletions in Discord** turned on (Janitor ›
+Settings), each **Notify** step also posts in one channel of your Discord server: the title (with the
+season) and when it will be deleted, shown in each reader's own time zone, with a **Keep it for…**
+menu.
+
+- Anyone who can see the channel (Discord's channel permissions decide who that is) can choose how
+  long to keep it from the **Keep options in Discord** (Janitor › Settings): **3 days**, **1 week**
+  and **2 weeks** to start with. Add your own (e.g. 2 days or 12 days, in days or weeks, 1–365 days),
+  remove any of them, or reset them; there is always at least one and at most ten.
+- Choosing one keeps the movie, season or show for that long for every rule, like Keep in
+  JellyWatcher, and the cleanup stops. The Janitor log says who kept it and for how long. Once that
+  time is up, the Janitor may pick it up again.
+- A message keeps the options it was posted with; changed options apply to the next announcements.
+- The message then loses its menu and says until when it is kept. When the cleanup ends otherwise, it
+  says so too: deleted, kept in JellyWatcher, or no longer scheduled. With *Remove the Discord message
+  once it was deleted*, a deleted item's message is removed instead.
+- A rule with more than one Notify step replaces its earlier message with the new one.
+- Dry runs and **Delete now** never post in Discord.
+
+**Setting up the bot.** In the Discord Developer Portal, create an application just for JellyWatcher
+and copy its bot token (Bot › Reset Token). Turn off **Public Bot** and leave every privileged intent
+off. Invite it with only *View Channel*, *Send Messages* and *Embed Links* (if the bot cannot see the
+channel yet, saving the integration shows the invite link). Turn on Developer Mode in Discord,
+right-click the channel › **Copy Channel ID**, and enter both under Integrations › Discord. **Send a
+test message** posts a message with a button: pressing it checks that clicks reach JellyWatcher.
+
+**Security and privacy.**
+
+- JellyWatcher connects **out** to Discord's gateway (`wss://*.discord.gg`) and REST API
+  (`https://discord.com`); it needs no public address, port forwarding or reverse proxy, and has no
+  endpoint Discord (or anyone else) calls.
+- The bot asks for **no intents**: Discord sends it no messages, members or presences. It never reads
+  the channel, and posts nothing but the announcements and the test message.
+- Messages hold only the title, the season and the date. No requester names, sizes, rule names,
+  links, posters or JellyWatcher addresses; titles are escaped and mentions are disabled.
+- The Keep menu carries a random value, not an id. A choice counts only from the configured channel
+  of a server, on the message JellyWatcher posted for that cleanup, for this bot's application, and
+  only for a duration that message offered; anything else gets a private “does not work” answer. Every answer about a refusal is only visible
+  to the person who pressed.
+- The bot token is stored encrypted, only sent to Discord, never shown again, and redacted from logs.
+  Saving warns when the bot is public or in more than one server.
+- Changing the channel, or disconnecting Discord, first takes the menus off the messages already
+  posted.
 
 ## Limits
 

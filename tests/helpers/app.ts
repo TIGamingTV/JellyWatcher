@@ -55,6 +55,7 @@ export async function testApp(env: Record<string, string> = {}) {
   const users = () => (db.prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n;
   const app = await buildApp(ctx, { setupCode: () => (users() === 0 ? SETUP_CODE : null), serveWeb: false });
   const close = async () => {
+    ctx.discord.stop();
     await app.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   };
