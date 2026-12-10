@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { Logger } from 'pino';
 import type { AppConfig } from './config.js';
 import type { DB } from './db/index.js';
+import { DiscordBot } from './discord/bot.js';
 import { AnimeIds } from './providers/anime.js';
 import type { SecretBox } from './security/crypto.js';
 import { ActivityService } from './services/activity.js';
@@ -30,6 +31,8 @@ export class AppContext {
   readonly watches: WatchService;
   /** MyAnimeList / AniList / Simkl ids → TMDb, loaded on first use. */
   readonly animeIds: AnimeIds;
+  /** The Janitor's Discord bot (Keep buttons); connects only once started. */
+  readonly discord: DiscordBot;
 
   constructor(
     readonly config: AppConfig,
@@ -48,6 +51,7 @@ export class AppContext {
     this.activity = new ActivityService(db);
     this.jobs = new JobRunner(db, log.child({ component: 'jobs' }));
     this.watches = new WatchService(db);
+    this.discord = new DiscordBot(this);
     this.animeIds = new AnimeIds({ cacheFile: path.join(config.dataDir, 'cache', 'anime-ids.json'), log: log.child({ component: 'anime-ids' }) });
   }
 

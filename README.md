@@ -107,8 +107,9 @@ The database is backed up to `data/backups/` and migrated automatically on start
   Watched on every entry. It can also keep any list in Jellyfin as a **collection** or a **private
   playlist** in your order, so it shows up in every Jellyfin app, including Infuse.
 - **Janitor (optional, `JW_JANITOR=true`):** cleans up watched requests by your rules. A pipeline
-  editor per rule (waits, Home Assistant notifications, approvals, conditions, deletions) deletes
-  watched seasons, shows and movies in Sonarr and Radarr and the request in Seerr, once the
+  editor per rule (waits, Home Assistant notifications, Discord announcements with a Keep menu,
+  approvals, conditions, deletions) deletes watched seasons, shows and movies in Sonarr and Radarr
+  and the request in Seerr, once the
   requester, the people watching along, or anyone you choose have finished. Dry run, approvals,
   per-title *Keep*, a deletion window and a full log keep it safe. With it, any list can **request
   automatically**: what you are watching and the next entry stay requested, and the list pauses
@@ -144,6 +145,7 @@ Server connections:
 | **Trakt** | For Trakt lists | Client ID + Secret of a free app from trakt.tv/oauth/applications. |
 | **Sonarr / Radarr** | Janitor only | URL + API key. |
 | **Home Assistant** | Janitor only, optional | URL + long-lived access token + notify service. |
+| **Discord** | Janitor only, optional | Bot token + channel ID. Outbound only, no public address needed. |
 
 Details and verified limits per service: [docs/integration-matrix.md](docs/integration-matrix.md).
 

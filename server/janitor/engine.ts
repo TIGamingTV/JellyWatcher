@@ -5,6 +5,7 @@ import { scrub } from '../logger.js';
 import { sonarrSeasons } from '../providers/sonarr.js';
 import { triggerJob } from '../sync/scheduler.js';
 import { DESTRUCTIVE_STEPS, GATE_LABEL, STEP_LABEL, unitLabel, type JanitorRule, type JanitorStep, type JanitorUnit } from '../../shared/janitor.js';
+import { announce, discordWanted, syncDiscordMessages } from './discord.js';
 import { formatBytes, formatDate, notifyAdmin, renderTemplate } from './notify.js';
 import { evaluatePolicy } from './policy.js';
 import { JanitorStore, type CandidateContext, type CandidateRow, type ExclusionRow } from './store.js';
@@ -270,6 +271,15 @@ export interface RunStats {
 
 export async function runJanitor(ctx: AppContext, opts: { now?: Date } = {}): Promise<{ status: 'ok' | 'partial' | 'skipped'; stats: Record<string, unknown> }> {
   if (!ctx.config.janitor) return { status: 'skipped', stats: { reason: 'JW_JANITOR is off' } };
+  try {
+    return await runOnce(ctx, opts);
+  } finally {
+    // Discord announcements follow what happened to their cleanups (deleted, kept, cancelled).
+    await syncDiscordMessages(ctx);
+  }
+}
+
+async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status: 'ok' | 'partial' | 'skipped'; stats: Record<string, unknown> }> {
   const now = opts.now ?? new Date();
   const store = new JanitorStore(ctx.db);
   const settings = ctx.settings.all();
@@ -434,8 +444,13 @@ export async function runJanitor(ctx: AppContext, opts: { now?: Date } = {}): Pr
             msg = `${msg} ${APPROVE_HINT}`;
             ctxt.approvalAsked = true;
           }
-          const r = await notifyAdmin(ctx, `${prefix}JellyWatcher Janitor`, msg);
-          log('notify', r.ok ? 'ok' : 'skipped', r.ok ? msg : `${msg} (not sent: ${r.error})`);
+          // Home Assistant tells the administrator; Discord (when on) tells everyone in its channel,
+          // with a Keep button. Dry runs never reach Discord: nothing is really going to be deleted.
+          const toDiscord = discordWanted(ctx, dry);
+          const r = toDiscord && !ctx.integrations.isReady('homeassistant') ? null : await notifyAdmin(ctx, `${prefix}JellyWatcher Janitor`, msg);
+          const d = toDiscord ? await announce(ctx, c, label, ctxt.dueAt) : null;
+          const notes = [r && !r.ok ? `not sent: ${r.error}` : null, d ? (d.ok ? 'posted in Discord' : `not posted in Discord: ${d.error}`) : null].filter(Boolean);
+          log('notify', r?.ok || d?.ok ? 'ok' : 'skipped', notes.length ? `${msg} (${notes.join('; ')})` : msg);
           c.step_index++;
           c.anchor_at = now.toISOString();
           stats.steps++;

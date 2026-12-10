@@ -17,7 +17,7 @@ export interface HttpClientOptions {
 }
 
 export interface RequestOptions {
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   path: string;
   query?: Record<string, string | number | boolean | undefined | null>;
   body?: unknown;
@@ -211,6 +211,10 @@ export class HttpClient {
 
   put<T = unknown>(path: string, body?: unknown, extra: Partial<RequestOptions> = {}) {
     return this.request<T>({ ...extra, method: 'PUT', path, body });
+  }
+
+  patch<T = unknown>(path: string, body?: unknown, extra: Partial<RequestOptions> = {}) {
+    return this.request<T>({ ...extra, method: 'PATCH', path, body });
   }
 
   /** DELETE is never retried automatically (it may have succeeded before the connection dropped). */

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { z } from 'zod';
 import { nowIso, parseJson, type DB } from '../db/index.js';
+import { DEFAULT_DISCORD_KEEP_OPTIONS, MAX_DISCORD_KEEP_DAYS, MAX_DISCORD_KEEP_OPTIONS } from '../../shared/janitor.js';
 
 export const SettingsSchema = z.object({
   'sync.listsIntervalMinutes': z.number().int().min(15).max(10080),
@@ -21,6 +22,17 @@ export const SettingsSchema = z.object({
   'janitor.notifyDone': z.boolean(),
   'janitor.notifyFailed': z.boolean(),
   'janitor.notifyApproval': z.boolean(),
+  /** Notify steps also post in the Discord channel, with a Keep button for everyone there. */
+  'janitor.discordAnnounce': z.boolean(),
+  /** What people choose from when they keep something in Discord (days, sorted, no duplicates). */
+  'janitor.discordKeepOptions': z
+    .array(z.number().int().min(1, 'Keep for at least 1 day.').max(MAX_DISCORD_KEEP_DAYS, `Keep for at most ${MAX_DISCORD_KEEP_DAYS} days.`))
+    .min(1, 'Offer at least one way to keep it.')
+    .max(MAX_DISCORD_KEEP_OPTIONS, `Offer at most ${MAX_DISCORD_KEEP_OPTIONS} ways to keep it.`)
+    .refine((a) => new Set(a).size === a.length, 'Each option can only be there once.')
+    .transform((a) => [...a].sort((x, y) => x - y)),
+  /** Remove the Discord message once its item was deleted (otherwise it says so). */
+  'janitor.discordDeleteMessages': z.boolean(),
 });
 export type AppSettings = z.infer<typeof SettingsSchema>;
 
@@ -40,6 +52,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   'janitor.notifyDone': true,
   'janitor.notifyFailed': true,
   'janitor.notifyApproval': true,
+  'janitor.discordAnnounce': false,
+  'janitor.discordKeepOptions': DEFAULT_DISCORD_KEEP_OPTIONS,
+  'janitor.discordDeleteMessages': false,
 };
 
 export class SettingsStore {

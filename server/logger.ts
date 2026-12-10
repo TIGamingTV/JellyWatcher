@@ -14,6 +14,7 @@ export const REDACT_PATHS = [
   '*.password',
   '*.apiKey',
   '*.token',
+  '*.botToken',
   '*.accessToken',
   '*.refreshToken',
   '*.clientSecret',
@@ -27,6 +28,9 @@ const SECRET_PATTERNS: RegExp[] = [
   /(X-Api-Key:\s*)\S+/gi,
   /(X-JW-Plugin-Key:\s*)\S+/gi,
   /(\b)jwp_[A-Za-z0-9_-]{8,}/g,
+  // Discord: "Authorization: Bot <token>" and interaction tokens in callback URLs.
+  /(\bBot\s+)[A-Za-z0-9._~+/=-]{20,}/g,
+  /(\/interactions\/\d+\/)[A-Za-z0-9._~-]+/g,
   /([?&](?:api_?key|apikey|token|access_token|refresh_token|code|secret|client_secret)=)[^&\s]+/gi,
 ];
 

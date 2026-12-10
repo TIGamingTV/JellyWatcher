@@ -7,7 +7,11 @@ import { useToast } from '../lib/session';
 import { bytes, date, dateTime } from '../lib/format';
 import { Banner, CenterLoading, ConfirmSheet, EmptyState, ErrorState, Field, PageHeader, Segmented, Sheet, Spinner, Time, Toggle } from '../components/ui';
 import {
+  DEFAULT_DISCORD_KEEP_OPTIONS,
   DEFAULT_NOTIFY_MESSAGE,
+  MAX_DISCORD_KEEP_DAYS,
+  MAX_DISCORD_KEEP_OPTIONS,
+  keepLabel,
   GATE_LABEL,
   STEPS_FOR_UNIT,
   STEP_LABEL,
@@ -63,8 +67,8 @@ interface CandidateView {
 }
 
 interface OverviewData {
-  settings: Record<string, number | boolean | string>;
-  services: { sonarr: boolean; radarr: boolean; seerr: boolean; jellyfin: boolean; homeassistant: boolean };
+  settings: Record<string, number | boolean | string | number[]>;
+  services: { sonarr: boolean; radarr: boolean; seerr: boolean; jellyfin: boolean; homeassistant: boolean; discord: boolean };
   rules: { total: number; enabled: number; dryRun: number };
   candidates: CandidateView[];
   freedBytes: { total: number; last30Days: number };
@@ -277,7 +281,11 @@ function Overview() {
           Steps that need them fail until you connect them in <Link to="/integrations">Integrations</Link>.
         </Banner>
       )}
-      {!d.services.homeassistant && <Banner kind="info">Connect <Link to="/integrations/homeassistant">Home Assistant</Link> to get warned before anything is deleted.</Banner>}
+      {!d.services.homeassistant && !d.services.discord && (
+        <Banner kind="info">
+          Connect <Link to="/integrations/homeassistant">Home Assistant</Link> to get warned before anything is deleted, or <Link to="/integrations/discord">Discord</Link> to warn everyone and let them keep it.
+        </Banner>
+      )}
       {d.rules.total === 0 && (
         <Banner kind="info" title="No rules yet" action={<Link className="btn btn-small" to="/janitor/rules">Add a Rule</Link>}>
           Start from a template; new rules start turned off and in dry run.
@@ -379,7 +387,7 @@ function Overview() {
         )}
       </Section>
 
-      <JanitorSettings settings={d.settings} publicUrl={d.publicUrl} onSaved={refresh} />
+      <JanitorSettings settings={d.settings} publicUrl={d.publicUrl} discord={d.services.discord} onSaved={refresh} />
       {keep && <KeepSheet c={keep} onClose={() => setKeep(null)} onDone={() => void refresh()} />}
       {deleteNow && <DeleteNowSheet c={deleteNow} onClose={() => setDeleteNow(null)} onDone={() => setTimeout(() => void refresh(), 800)} />}
     </div>
@@ -537,7 +545,7 @@ function KeepSheet({ c, onClose, onDone }: { c: { id?: number; titleId: number; 
   );
 }
 
-function JanitorSettings({ settings, publicUrl, onSaved }: { settings: OverviewData['settings']; publicUrl: boolean; onSaved: () => void }) {
+function JanitorSettings({ settings, publicUrl, discord, onSaved }: { settings: OverviewData['settings']; publicUrl: boolean; discord: boolean; onSaved: () => void }) {
   const toast = useToast();
   const [v, setV] = useState(settings);
   useEffect(() => setV(settings), [settings]);
@@ -584,6 +592,33 @@ function JanitorSettings({ settings, publicUrl, onSaved }: { settings: OverviewD
             <Toggle checked={Boolean(v[k])} onChange={(x) => setV({ ...v, [k]: x })} label={label} />
           </div>
         ))}
+        <div className="inline" style={{ justifyContent: 'space-between' }}>
+          <div>
+            <div>Announce upcoming deletions in Discord</div>
+            <div className="row-sub">
+              {discord ? (
+                'Notify steps also post in the Discord channel: only the title and when it will be deleted, with a Keep menu for everyone there. Not in dry runs.'
+              ) : (
+                <>
+                  Connect <Link to="/integrations/discord">Discord</Link> first.
+                </>
+              )}
+            </div>
+          </div>
+          <Toggle checked={Boolean(v['janitor.discordAnnounce'])} onChange={(x) => setV({ ...v, 'janitor.discordAnnounce': x })} label="Announce upcoming deletions in Discord" disabled={!discord && !v['janitor.discordAnnounce']} />
+        </div>
+        {Boolean(v['janitor.discordAnnounce']) && (
+          <>
+            <KeepOptionsEditor
+              value={Array.isArray(v['janitor.discordKeepOptions']) ? v['janitor.discordKeepOptions'] : DEFAULT_DISCORD_KEEP_OPTIONS}
+              onChange={(options) => setV({ ...v, 'janitor.discordKeepOptions': options })}
+            />
+            <div className="inline" style={{ justifyContent: 'space-between' }}>
+              <span>Remove the Discord message once it was deleted</span>
+              <Toggle checked={Boolean(v['janitor.discordDeleteMessages'])} onChange={(x) => setV({ ...v, 'janitor.discordDeleteMessages': x })} label="Remove the Discord message once it was deleted" />
+            </div>
+          </>
+        )}
         <div className="form-actions">
           <button className="btn btn-primary" onClick={save}>
             Save Settings
@@ -591,6 +626,77 @@ function JanitorSettings({ settings, publicUrl, onSaved }: { settings: OverviewD
         </div>
       </div>
     </Section>
+  );
+}
+
+/** The durations people choose from in Discord's Keep menu: add, remove, at least one. */
+function KeepOptionsEditor({ value, onChange }: { value: number[]; onChange: (v: number[]) => void }) {
+  const [amount, setAmount] = useState('');
+  const [unit, setUnit] = useState<'days' | 'weeks'>('days');
+  const days = Number(amount) * (unit === 'weeks' ? 7 : 1);
+  const problem = !amount
+    ? null
+    : !Number.isInteger(days) || days < 1
+      ? 'Enter a whole number of at least 1.'
+      : days > MAX_DISCORD_KEEP_DAYS
+        ? `At most ${MAX_DISCORD_KEEP_DAYS} days.`
+        : value.includes(days)
+          ? `${keepLabel(days)} is there already.`
+          : value.length >= MAX_DISCORD_KEEP_OPTIONS
+            ? `At most ${MAX_DISCORD_KEEP_OPTIONS} options.`
+            : null;
+  const add = () => {
+    if (!amount || problem) return;
+    onChange([...value, days].sort((a, b) => a - b));
+    setAmount('');
+  };
+  return (
+    <Field label="Keep options in Discord" hint="What people choose from in the Keep menu. After that time, the Janitor may pick it up again." error={problem}>
+      {(id, d) => (
+        <div className="stack">
+          <div className="inline" style={{ flexWrap: 'wrap', gap: 8 }}>
+            {value.map((n) => (
+              <span key={n} className="pill inline" style={{ gap: 4 }}>
+                {keepLabel(n)}
+                <button className="icon-btn" type="button" aria-label={`Remove ${keepLabel(n)}`} disabled={value.length <= 1} title={value.length <= 1 ? 'Keep at least one option.' : undefined} onClick={() => onChange(value.filter((x) => x !== n))}>
+                  <X size={14} aria-hidden />
+                </button>
+              </span>
+            ))}
+          </div>
+          <div className="inline">
+            <input
+              id={id}
+              aria-describedby={d}
+              className="input tabular"
+              type="number"
+              min={1}
+              max={MAX_DISCORD_KEEP_DAYS}
+              style={{ width: 90 }}
+              placeholder="12"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  add();
+                }
+              }}
+            />
+            <select className="select select-compact" aria-label="Unit" value={unit} onChange={(e) => setUnit(e.target.value as 'days' | 'weeks')}>
+              <option value="days">days</option>
+              <option value="weeks">weeks</option>
+            </select>
+            <button className="btn btn-small" type="button" onClick={add} disabled={!amount || Boolean(problem)}>
+              <Plus size={14} aria-hidden /> Add
+            </button>
+            <button className="btn btn-small btn-plain" type="button" onClick={() => onChange(DEFAULT_DISCORD_KEEP_OPTIONS)}>
+              Reset
+            </button>
+          </div>
+        </div>
+      )}
+    </Field>
   );
 }
 
@@ -1163,7 +1269,7 @@ function StepFields({ step, onChange }: { step: JanitorStep; onChange: (s: Janit
         <>
           <textarea className="textarea" rows={2} maxLength={500} value={step.message} placeholder={DEFAULT_NOTIFY_MESSAGE} onChange={(e) => onChange({ ...step, message: e.target.value })} aria-label="Message" />
           <div className="row-sub">
-            Placeholders: {'{title}'} (with the season), {'{show}'}, {'{date}'} of the next deletion, {'{requester}'}, {'{size}'}, {'{rule}'}.
+            Placeholders: {'{title}'} (with the season), {'{show}'}, {'{date}'} of the next deletion, {'{requester}'}, {'{size}'}, {'{rule}'}. This message goes to Home Assistant; Discord only gets the title and the date, with a Keep menu.
           </div>
         </>
       );
