@@ -1,8 +1,8 @@
 import type { AppContext } from '../context.js';
 import { nowIso, parseJson } from '../db/index.js';
-import { errorMessage } from '../http/errors.js';
+import { ProviderError, errorMessage } from '../http/errors.js';
 import { scrub } from '../logger.js';
-import { sonarrSeasons } from '../providers/sonarr.js';
+import { sonarrSeasons, type SonarrSeries } from '../providers/sonarr.js';
 import { triggerJob } from '../sync/scheduler.js';
 import { DESTRUCTIVE_STEPS, GATE_LABEL, STEP_LABEL, unitLabel, type JanitorRule, type JanitorStep, type JanitorUnit } from '../../shared/janitor.js';
 import { announce, discordWanted, syncDiscordMessages } from './discord.js';
@@ -20,6 +20,44 @@ import { runAutoRequests } from './watchlists.js';
  */
 
 const MAX_ATTEMPTS = 5;
+/** How soon a step waiting for Sonarr, Radarr or Seerr to be reachable again is tried again (on the next run after it). */
+const UNREACHABLE_RETRY_MS = 15 * 60_000;
+
+type Service = 'sonarr' | 'radarr' | 'seerr';
+const SERVICE_NAME: Record<Service, string> = { sonarr: 'Sonarr', radarr: 'Radarr', seerr: 'Seerr' };
+/** The service each step talks to. */
+const STEP_SERVICE: Partial<Record<JanitorStep['type'], Service>> = {
+  gate: 'sonarr',
+  sonarr_delete_season: 'sonarr',
+  sonarr_delete_series: 'sonarr',
+  radarr_delete_movie: 'radarr',
+  seerr_delete_request: 'seerr',
+  seerr_delete_media: 'seerr',
+};
+
+/**
+ * The service is down or restarting rather than refusing: no connection, no answer in time, or a
+ * proxy or the service saying it is unavailable (502, 503, 504). Waiting for it is not a failure. A
+ * plain 500 is the service failing at the job itself (e.g. no permission to delete a file) and is.
+ */
+export function unreachable(err: unknown): boolean {
+  return err instanceof ProviderError && (err.kind === 'network' || err.kind === 'timeout' || [502, 503, 504].includes(err.status ?? 0));
+}
+
+/** Files deleted before a deletion stopped halfway (they are gone, so the cleanup has acted). */
+export interface PartialDelete {
+  files: number;
+  bytes: number;
+}
+const partialOf = (err: unknown): PartialDelete | null => {
+  const p = (err as { partial?: PartialDelete } | null)?.partial;
+  return p && p.files > 0 ? p : null;
+};
+
+/** Season rules: the seasons a cleanup of the whole show stands for (nothing of it was left to watch). */
+export function wholeShowSeasons(c: Pick<CandidateRow, 'season'>, ctxt: CandidateContext): number[] | null {
+  return c.season === -1 && ctxt.seasons?.length ? ctxt.seasons : null;
+}
 
 export interface EvaluationRow {
   ruleId: number;
@@ -35,11 +73,14 @@ export interface EvaluationRow {
   candidateId: number | null;
   /** Nothing to show or clean up: gone from Jellyfin and Sonarr/Radarr, or a season the request moved past. */
   hidden?: boolean;
+  /** Season rules: nothing of the show is left to watch, so it is cleaned up as a whole (these seasons). */
+  wholeShow?: number[];
 }
 
 /** Reads Sonarr and Radarr once, only when a rule needs them. */
 export async function loadArr(ctx: AppContext, rules: Pick<JanitorRule, 'mediaType'>[]): Promise<ArrSnapshot> {
   const errors: string[] = [];
+  const down: ('sonarr' | 'radarr')[] = [];
   const needTv = rules.some((r) => r.mediaType === 'tv');
   const needMovies = rules.some((r) => r.mediaType === 'movie');
   const sonarr = needTv ? ctx.integrations.sonarr() : null;
@@ -54,6 +95,7 @@ export async function loadArr(ctx: AppContext, rules: Pick<JanitorRule, 'mediaTy
           (err) => {
             ctx.integrations.markError('sonarr', err);
             errors.push(`Sonarr: ${errorMessage(err)}`);
+            if (unreachable(err)) down.push('sonarr');
             return null;
           },
         )
@@ -67,12 +109,13 @@ export async function loadArr(ctx: AppContext, rules: Pick<JanitorRule, 'mediaTy
           (err) => {
             ctx.integrations.markError('radarr', err);
             errors.push(`Radarr: ${errorMessage(err)}`);
+            if (unreachable(err)) down.push('radarr');
             return null;
           },
         )
       : null,
   ]);
-  return arrIndex(series, movies, errors);
+  return { ...arrIndex(series, movies, errors), unreachable: down };
 }
 
 /** `season` -1 stands for the whole title (movies, whole shows): keeping any season of it counts. */
@@ -100,6 +143,8 @@ interface Judged {
   row: EvaluationRow;
   unit: Unit;
   context: CandidateContext;
+  /** A whole show: the cleanups of its seasons it takes the place of (none of them started yet). */
+  replaces?: CandidateRow[];
 }
 
 /** Judges one rule's units. `claimed` holds titles an earlier rule already handles. */
@@ -181,6 +226,79 @@ function judgeRule(ctx: AppContext, rule: JanitorRule, units: Unit[], arr: ArrSn
   return out;
 }
 
+/** A season cleanup that has not started: nothing deleted, approved or announced yet (only waits behind it). */
+const notStarted = (rule: JanitorRule, c: CandidateRow) =>
+  !c.acted && c.state !== 'running' && c.state !== 'done' && !c.approved_at && rule.steps.slice(0, c.step_index).every((s) => s.type === 'wait');
+
+/**
+ * Season rules that delete the show after its last season: a show with nothing left to watch (every
+ * season in the library ready, nothing else of it left or to come, see showFinished) becomes one
+ * cleanup for the whole show (season -1), so it is announced once and deleted in one go rather than
+ * season by season. Not while one of its season cleanups is under way (announced, approved or
+ * deleting); those finish one by one.
+ */
+function wholeShows(ctx: AppContext, store: JanitorStore, rule: JanitorRule, judged: Judged[], arr: ArrSnapshot): Judged[] {
+  if (!wholeShowGates(rule) || !arr.sonarr) return judged;
+  const byTitle = new Map<number, Judged[]>();
+  for (const j of judged) byTitle.set(j.unit.titleId, [...(byTitle.get(j.unit.titleId) ?? []), j]);
+  const out: Judged[] = [];
+  for (const [titleId, list] of byTitle) {
+    const whole = wholeShow(ctx, store, rule, titleId, list, arr);
+    if (whole) out.push(whole);
+    else out.push(...list);
+  }
+  return out;
+}
+
+function wholeShow(ctx: AppContext, store: JanitorStore, rule: JanitorRule, titleId: number, list: Judged[], arr: ArrSnapshot): Judged | null {
+  const ready = list.filter((j) => j.row.status === 'eligible');
+  // Every season is ready or gone from Jellyfin (what Sonarr still has of it is checked below).
+  if (!ready.length || list.some((j) => j.row.status !== 'eligible' && j.row.status !== 'not_in_library')) return null;
+  const first = list[0]!;
+  const series = findSeries(arr, { tvdb_id: first.unit.tvdbId, tmdb_id: first.unit.tmdbId });
+  if (!series) return null;
+  const open = store.forTitle(titleId).filter((c) => c.rule_id === rule.id && c.season >= 0 && c.state !== 'done');
+  if (open.some((c) => !notStarted(rule, c))) return null;
+  const seasons = ready.map((j) => j.unit.season).sort((a, b) => a - b);
+  if (!showFinished(ctx, rule, titleId, series, seasons)) return null;
+  const uniq = <T>(xs: T[]) => [...new Set(xs)];
+  const all = list.map((j) => j.context);
+  const sizeBytes = series.statistics?.sizeOnDisk ?? null;
+  const context: CandidateContext = {
+    title: first.unit.title,
+    requestIds: uniq(all.flatMap((x) => x.requestIds ?? [])),
+    seerrRequestIds: uniq(all.flatMap((x) => x.seerrRequestIds ?? [])),
+    requesterIds: uniq(all.flatMap((x) => x.requesterIds ?? [])),
+    requesters: uniq(all.flatMap((x) => x.requesters ?? [])),
+    sizeBytes,
+    seasons,
+  };
+  const unit: Unit = {
+    ...first.unit,
+    season: -1,
+    requests: [...new Map(list.flatMap((j) => j.unit.requests).map((r) => [r.id, r])).values()],
+    episodes: ready.flatMap((j) => j.unit.episodes),
+    episodeCount: ready.reduce((n, j) => n + j.unit.episodeCount, 0),
+    next: null,
+    inLibrary: true,
+    incomplete: null,
+    sizeBytes,
+  };
+  const row: EvaluationRow = {
+    ...first.row,
+    season: -1,
+    requesters: context.requesters!,
+    status: 'eligible',
+    reason: null,
+    eligibleAt: ready.map((j) => j.row.eligibleAt!).sort().at(-1)!,
+    sizeBytes,
+    candidateId: null,
+    hidden: false,
+    wholeShow: seasons,
+  };
+  return { row, unit, context, replaces: open };
+}
+
 /** What every rule would do right now, without changing anything (rule preview). */
 export async function previewRules(ctx: AppContext, rules: JanitorRule[], now = new Date()): Promise<{ rows: EvaluationRow[]; errors: string[] }> {
   const store = new JanitorStore(ctx.db);
@@ -191,7 +309,7 @@ export async function previewRules(ctx: AppContext, rules: JanitorRule[], now = 
   const rows: EvaluationRow[] = [];
   for (const rule of rules) {
     if (!cache.has(rule.unit)) cache.set(rule.unit, buildUnits(ctx, rule.unit, arr));
-    for (const j of judgeRule(ctx, rule, cache.get(rule.unit)!, arr, exclusions, claimed, now)) {
+    for (const j of wholeShows(ctx, store, rule, judgeRule(ctx, rule, cache.get(rule.unit)!, arr, exclusions, claimed, now), arr)) {
       if (j.row.hidden) continue;
       j.row.candidateId = store.candidateFor(rule.id, j.unit.titleId, j.unit.season)?.id ?? null;
       rows.push(j.row);
@@ -267,6 +385,8 @@ export interface RunStats {
   autoRequestProblems?: number;
   blocked?: string;
   errors?: string[];
+  /** Services steps waited for because they could not be reached. */
+  unreachable?: string[];
 }
 
 export async function runJanitor(ctx: AppContext, opts: { now?: Date } = {}): Promise<{ status: 'ok' | 'partial' | 'skipped'; stats: Record<string, unknown> }> {
@@ -296,18 +416,32 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
   const seen = new Set<number>();
   const nowIsoStr = now.toISOString();
   const nextSeasonUnits: { rule: JanitorRule; unit: Unit }[] = [];
+  // Without Sonarr data for shows (or Radarr for movies) the evaluation would be incomplete (no
+  // seasons to come, sizes or show status): nothing starts and nothing is dropped until it is back.
+  const arrFailed = (rule: Pick<JanitorRule, 'mediaType'>) => (rule.mediaType === 'tv' ? ctx.integrations.isReady('sonarr') && !arr.sonarr : ctx.integrations.isReady('radarr') && !arr.radarr);
   // Requesters already past the seasons they asked for: those seasons join their request first.
-  stats.nextSeasons += catchUp(ctx, store, rules, arr, now);
-  // Without Sonarr data for shows (or Radarr for movies) the evaluation would be incomplete; keep what exists.
-  const arrFailed = (rule: JanitorRule) => (rule.mediaType === 'tv' ? ctx.integrations.isReady('sonarr') && !arr.sonarr : ctx.integrations.isReady('radarr') && !arr.radarr);
+  if (!arrFailed({ mediaType: 'tv' })) stats.nextSeasons += catchUp(ctx, store, rules, arr, now);
   for (const rule of rules) {
     if (!cache.has(rule.unit)) cache.set(rule.unit, buildUnits(ctx, rule.unit, arr));
-    const judged = judgeRule(ctx, rule, cache.get(rule.unit)!, arr, exclusions, claimed, now);
+    const all = judgeRule(ctx, rule, cache.get(rule.unit)!, arr, exclusions, claimed, now);
+    const judged = wholeShows(ctx, store, rule, all, arr);
     stats.units += judged.length;
-    for (const { row, unit, context } of judged) {
+    for (const { row, unit } of all) {
       if (rule.unit === 'season' && rule.nextSeason.enabled && row.status !== 'claimed' && unit.next) nextSeasonUnits.push({ rule, unit });
+    }
+    for (const { row, unit, context, replaces } of judged) {
       const existing = store.candidateFor(rule.id, unit.titleId, unit.season);
+      if (arrFailed(rule)) {
+        if (existing) seen.add(existing.id);
+        continue;
+      }
       if (row.status === 'eligible') {
+        // Nothing of the show is left to watch: its season cleanups that have not started give way to one for the whole show.
+        for (const old of replaces ?? []) {
+          store.removeCandidate(old.id);
+          stats.cancelled++;
+          store.log({ candidateId: old.id, ruleId: rule.id, ruleName: rule.name, titleId: unit.titleId, title: unit.title, season: old.season, step: 'cancel', outcome: 'info', message: 'Nothing of the show is left to watch: it is cleaned up as a whole instead.', at: nowIsoStr });
+        }
         stats.eligible++;
         const prev = existing ? parseJson<CandidateContext>(existing.context, {}) : null;
         const sameRequests = prev && JSON.stringify([...(prev.requestIds ?? [])].sort()) === JSON.stringify([...(context.requestIds ?? [])].sort());
@@ -336,6 +470,27 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
         store.log({ candidateId: existing.id, ruleId: rule.id, ruleName: rule.name, titleId: unit.titleId, title: unit.title, season: unit.season, step: 'cancel', outcome: 'info', message: row.reason ?? 'No longer eligible.', at: nowIsoStr });
       }
     }
+    // Whole-show cleanups of shows with something left again (or kept since) stop like any cleanup
+    // that is no longer ready; their seasons are cleaned up one by one again.
+    if (wholeShowGates(rule) && !arrFailed(rule)) {
+      const whole = new Set(judged.filter((j) => j.row.wholeShow).map((j) => j.unit.titleId));
+      for (const titleId of new Set(all.map((j) => j.unit.titleId))) {
+        const existing = whole.has(titleId) ? undefined : store.candidateFor(rule.id, titleId, -1);
+        if (!existing || seen.has(existing.id)) continue;
+        const rows = all.filter((j) => j.unit.titleId === titleId);
+        if (rows.some((j) => j.row.status === 'claimed')) continue;
+        const ex = rows.find((j) => j.row.status === 'excluded');
+        const kept = ex !== undefined && existing.state !== 'done' && existing.state !== 'running';
+        if (!kept && (existing.acted || existing.state === 'done' || existing.state === 'running')) {
+          seen.add(existing.id);
+          continue;
+        }
+        store.removeCandidate(existing.id);
+        stats.cancelled++;
+        const message = ex?.row.reason ?? 'Something of the show is left to watch or still to come again: its seasons are cleaned up one by one.';
+        store.log({ candidateId: existing.id, ruleId: rule.id, ruleName: rule.name, titleId, title: rows[0]!.unit.title, season: -1, step: 'cancel', outcome: 'info', message, at: nowIsoStr });
+      }
+    }
   }
   // Candidates no rule picked up this time (rule turned off, request gone) stop unless they already deleted something.
   for (const c of store.candidates(['waiting', 'awaiting_approval', 'failed'])) {
@@ -345,7 +500,8 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
     store.removeCandidate(c.id);
     stats.cancelled++;
     const ctxt = parseJson<CandidateContext>(c.context, {});
-    store.log({ candidateId: c.id, ruleId: c.rule_id, ruleName: rule?.name ?? store.rule(c.rule_id)?.name, titleId: c.title_id, title: ctxt.title ?? `Title ${c.title_id}`, season: c.season, step: 'cancel', outcome: 'info', message: rule ? 'No longer matches the rule.' : 'The rule was turned off.', at: nowIsoStr });
+    const message = !rule ? 'The rule was turned off.' : wholeShowSeasons(c, ctxt) ? 'Something of the show is left to watch or still to come again: its seasons are cleaned up one by one.' : 'No longer matches the rule.';
+    store.log({ candidateId: c.id, ruleId: c.rule_id, ruleName: rule?.name ?? store.rule(c.rule_id)?.name, titleId: c.title_id, title: ctxt.title ?? `Title ${c.title_id}`, season: c.season, step: 'cancel', outcome: 'info', message, at: nowIsoStr });
   }
 
   // ---- 2. Next seasons for requesters close to the end of a season, and watchlists that request
@@ -371,6 +527,8 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
   const windowOpen = inWindow(now, settings['janitor.windowStart'], settings['janitor.windowEnd']);
   let actions = 0;
   let deletedSomething = false;
+  // Services found unreachable in this run: steps that need them wait without trying (and timing out) again.
+  const down = new Set<Service>(arr.unreachable ?? []);
 
   const isDue = (c: CandidateRow) => !c.next_run_at || Date.parse(c.next_run_at) <= now.getTime();
   const due = store.candidates(['waiting']).filter(isDue);
@@ -393,6 +551,17 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
     const save = () => {
       c.context = JSON.stringify(ctxt);
       store.saveCandidate(c);
+    };
+    // Sonarr, Radarr or Seerr is down or restarting: the step waits for it, logged once per outage.
+    // It does not count as a failed attempt, so an outage of any length never stops a cleanup.
+    const waitFor = (service: Service, step: string, err?: unknown) => {
+      down.add(service);
+      if (err) ctx.integrations.markError(service, err);
+      const msg = `${SERVICE_NAME[service]} could not be reached, so this waits for it and tries again on the next run.`;
+      if (c.last_error !== msg) log(step, 'failed', err ? `${msg} (${scrub(errorMessage(err)).slice(0, 200)})` : msg);
+      c.last_error = msg;
+      c.next_run_at = new Date(now.getTime() + UNREACHABLE_RETRY_MS).toISOString();
+      stats.unreachable = [...down].map((s) => SERVICE_NAME[s]);
     };
     // A rule switched to dry run stops deleting at once, also for cleanups that already deleted something.
     const dry = c.dry_run === 1 || rule.mode === 'dry_run';
@@ -473,7 +642,7 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
           break;
         }
         case 'gate': {
-          const g = await gate(ctx, step.condition, c);
+          const g = await gate(ctx, step.condition, c, down);
           if (g === 'unknown') {
             // Sonarr unreachable: try again later rather than guessing.
             const msg = 'Sonarr could not be reached, so the condition cannot be checked. Trying again every hour.';
@@ -532,8 +701,21 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
             stop = true;
             break;
           }
+          const service = STEP_SERVICE[step.type]!;
           if (dry) {
-            const what = await describe(ctx, step, c);
+            if (down.has(service)) {
+              waitFor(service, step.type);
+              stop = true;
+              break;
+            }
+            let what: string;
+            try {
+              what = await describe(ctx, rule, step, c);
+            } catch (err) {
+              waitFor(service, step.type, err);
+              stop = true;
+              break;
+            }
             log(step.type, 'would', what);
             stats.wouldDelete++;
             c.step_index++;
@@ -558,8 +740,13 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
             stop = true;
             break;
           }
+          if (down.has(service)) {
+            waitFor(service, step.type);
+            stop = true;
+            break;
+          }
           try {
-            const r = await execute(ctx, step, c);
+            const r = await execute(ctx, rule, step, c);
             stats.steps++;
             // Nothing there to delete: no deletion to count against the limit, and nothing done yet.
             if (!r.skipped) {
@@ -576,6 +763,21 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
             c.step_index++;
             c.anchor_at = now.toISOString();
           } catch (err) {
+            // Files deleted before it stopped are gone: the cleanup has acted, and they count as freed.
+            const partial = partialOf(err);
+            if (partial) {
+              stats.freedBytes += partial.bytes;
+              ctxt.freedBytes = (ctxt.freedBytes ?? 0) + partial.bytes;
+              c.acted = 1;
+              deletedSomething = true;
+              log(step.type, 'ok', `Deleted ${partial.files} episode ${partial.files === 1 ? 'file' : 'files'} (${formatBytes(partial.bytes)}) before it stopped.`, partial.bytes);
+            }
+            // Down or restarting: wait for it without using up the attempts.
+            if (unreachable(err)) {
+              waitFor(service, step.type, err);
+              stop = true;
+              break;
+            }
             const message = scrub(errorMessage(err)).slice(0, 500);
             c.attempts++;
             c.last_error = message;
@@ -618,7 +820,7 @@ async function runOnce(ctx: AppContext, opts: { now?: Date }): Promise<{ status:
     void triggerJob(ctx, 'seerr', 'event');
     void triggerJob(ctx, 'jellyfin', 'event');
   }
-  return { status: stats.failed > 0 || arr.errors.length > 0 ? 'partial' : 'ok', stats: { ...stats } };
+  return { status: stats.failed > 0 || arr.errors.length > 0 || stats.unreachable ? 'partial' : 'ok', stats: { ...stats } };
 }
 
 /** Requests a watchlist made with automatic requesting. */
@@ -779,15 +981,39 @@ export function forgetRequests(ctx: AppContext, ids: number[], why = 'Removed by
   ctx.db.transaction(() => ids.forEach((id) => stmt.run(why, nowIso(), id)))();
 }
 
-async function execute(ctx: AppContext, step: JanitorStep, c: CandidateRow): Promise<StepResult> {
+const seasonList = (seasons: number[]) => (seasons.length === 1 ? `season ${seasons[0]}` : `seasons ${seasons.slice(0, -1).join(', ')} and ${seasons.at(-1)}`);
+
+const WHOLE_SHOW_NOTE = 'nothing of the show is left to watch, so the whole show is deleted next in one go.';
+
+async function execute(ctx: AppContext, rule: JanitorRule, step: JanitorStep, c: CandidateRow): Promise<StepResult> {
   const ctxt = parseJson<CandidateContext>(c.context, {});
   switch (step.type) {
     case 'sonarr_delete_season': {
       const { sonarr, series } = await sonarrSeries(ctx, c);
       if (!series) return { freedBytes: 0, message: 'The show is not in Sonarr; nothing to delete.', skipped: true };
-      if (step.unmonitor) await sonarr.setSeasonMonitored(series.id, c.season, false);
-      const r = await sonarr.deleteSeasonFiles(series.id, c.season);
-      return { freedBytes: r.bytes, message: `Deleted ${r.files} episode ${r.files === 1 ? 'file' : 'files'} of season ${c.season} (${formatBytes(r.bytes)})${step.unmonitor ? ' and unmonitored it' : ''}.` };
+      // A whole show: deleted in one go by the show deletion right after, unless something of it is
+      // left after all (checked again now); then its seasons' files go one by one as usual.
+      const whole = wholeShowSeasons(c, ctxt);
+      if (whole && showFinished(ctx, rule, c.title_id, series, whole)) return { freedBytes: 0, message: `Not deleted season by season: ${WHOLE_SHOW_NOTE}`, skipped: true };
+      const seasons = whole ?? [c.season];
+      let files = 0;
+      let bytes = 0;
+      try {
+        for (const season of seasons) {
+          if (step.unmonitor) await sonarr.setSeasonMonitored(series.id, season, false);
+          const r = await sonarr.deleteSeasonFiles(series.id, season);
+          files += r.files;
+          bytes += r.bytes;
+        }
+      } catch (err) {
+        const p = partialOf(err);
+        if (files + (p?.files ?? 0) > 0 && err instanceof Error) Object.assign(err, { partial: { files: files + (p?.files ?? 0), bytes: bytes + (p?.bytes ?? 0) } });
+        throw err;
+      }
+      return {
+        freedBytes: bytes,
+        message: `Deleted ${files} episode ${files === 1 ? 'file' : 'files'} of ${seasonList(seasons)} (${formatBytes(bytes)})${step.unmonitor ? ` and unmonitored ${seasons.length === 1 ? 'it' : 'them'}` : ''}.`,
+      };
     }
     case 'sonarr_delete_series': {
       const { sonarr, series } = await sonarrSeries(ctx, c);
@@ -828,16 +1054,21 @@ async function execute(ctx: AppContext, step: JanitorStep, c: CandidateRow): Pro
   }
 }
 
-/** What a destructive step would do (dry runs). */
-async function describe(ctx: AppContext, step: JanitorStep, c: CandidateRow): Promise<string> {
+/** What a destructive step would do (dry runs). Throws only when the service cannot be reached, so the step waits for it. */
+async function describe(ctx: AppContext, rule: JanitorRule, step: JanitorStep, c: CandidateRow): Promise<string> {
   const ctxt = parseJson<CandidateContext>(c.context, {});
   try {
     switch (step.type) {
       case 'sonarr_delete_season': {
         const { series } = await sonarrSeries(ctx, c);
         if (!series) return 'Would delete season files, but the show is not in Sonarr.';
-        const s = sonarrSeasons(series).find((x) => x.season === c.season);
-        return `Would delete ${s?.files ?? 0} episode files of season ${c.season} (${formatBytes(s?.sizeOnDisk)})${step.unmonitor ? ' and unmonitor it' : ''}.`;
+        const whole = wholeShowSeasons(c, ctxt);
+        if (whole && showFinished(ctx, rule, c.title_id, series, whole)) return `Would not delete it season by season: ${WHOLE_SHOW_NOTE}`;
+        const seasons = whole ?? [c.season];
+        const these = sonarrSeasons(series).filter((x) => seasons.includes(x.season));
+        const files = these.reduce((n, s) => n + s.files, 0);
+        const size = these.reduce((n, s) => n + s.sizeOnDisk, 0);
+        return `Would delete ${files} episode files of ${seasonList(seasons)} (${formatBytes(size)})${step.unmonitor ? ` and unmonitor ${seasons.length === 1 ? 'it' : 'them'}` : ''}.`;
       }
       case 'sonarr_delete_series': {
         const { series } = await sonarrSeries(ctx, c);
@@ -855,36 +1086,91 @@ async function describe(ctx: AppContext, step: JanitorStep, c: CandidateRow): Pr
         return STEP_LABEL[step.type];
     }
   } catch (err) {
+    if (unreachable(err)) throw err;
     return `Would run “${STEP_LABEL[step.type]}”, but: ${scrub(errorMessage(err))}`;
   }
 }
 
+/** Seasons of a title the Janitor deleted itself (for real). */
+function cleanedSeasons(ctx: AppContext, titleId: number): Set<number> {
+  return new Set((ctx.db.prepare('SELECT season FROM janitor_candidates WHERE title_id = ? AND acted = 1 AND dry_run = 0').all(titleId) as { season: number }[]).map((r) => r.season));
+}
+
+/**
+ * Whether nothing of a show is left apart from the seasons in `mine` (specials aside): no episode
+ * files, no monitored season with aired episodes still to download, and no season added to a request
+ * still to come, unless the Janitor deleted it. `filesOfMine`: the files of `mine` count too.
+ */
+function nothingLeft(ctx: AppContext, titleId: number, series: SonarrSeries, mine: Set<number>, filesOfMine: boolean): boolean {
+  const seasons = sonarrSeasons(series).filter((s) => s.season > 0);
+  if (seasons.some((s) => s.files > 0 && (filesOfMine || !mine.has(s.season)))) return false;
+  // Seasons the Janitor deleted itself are done, even when the step left them monitored.
+  const cleaned = cleanedSeasons(ctx, titleId);
+  // A monitored season with aired episodes but no files has not been downloaded yet: still to come.
+  if (seasons.some((s) => !mine.has(s.season) && s.monitored && s.episodes > 0 && !cleaned.has(s.season))) return false;
+  // A season added to a request is still to come (maybe not downloaded yet) until the Janitor deleted it.
+  const skip = [...mine];
+  const pending = ctx.db
+    .prepare(
+      `SELECT 1 FROM janitor_request_seasons s JOIN requests r ON r.id = s.request_id
+        WHERE s.title_id = ? AND s.season NOT IN (${skip.map(() => '?').join(',')}) AND r.request_status IN (2, 5)
+          AND NOT EXISTS (SELECT 1 FROM janitor_candidates c WHERE c.title_id = s.title_id AND c.season = s.season AND c.acted = 1 AND c.dry_run = 0)
+        LIMIT 1`,
+    )
+    .get(titleId, ...skip);
+  return !pending;
+}
+
+/**
+ * Season rules whose season deletion is followed (past conditions only) by the show's deletion can
+ * clean up a finished show as a whole: returns those conditions, or null for other rules.
+ */
+export function wholeShowGates(rule: Pick<JanitorRule, 'unit' | 'steps'>): Extract<JanitorStep, { type: 'gate' }>[] | null {
+  if (rule.unit !== 'season') return null;
+  const i = rule.steps.findIndex((s) => s.type === 'sonarr_delete_season');
+  if (i < 0) return null;
+  const gates: Extract<JanitorStep, { type: 'gate' }>[] = [];
+  for (const s of rule.steps.slice(i + 1)) {
+    if (s.type === 'sonarr_delete_series') return gates;
+    if (s.type !== 'gate') return null;
+    gates.push(s);
+  }
+  return null;
+}
+
+/**
+ * Whether a show is finished once `seasons` are cleaned up: the rule would delete the show right
+ * after them (its conditions hold), and nothing else of it is left or to come: no other files, no
+ * season still downloading or airing, and (with the next-season option) no later season to follow.
+ */
+function showFinished(ctx: AppContext, rule: JanitorRule, titleId: number, series: SonarrSeries, seasons: number[]): boolean {
+  const gates = wholeShowGates(rule);
+  if (!gates || !seasons.length) return false;
+  if (gates.some((g) => g.condition === 'series_ended') && series.status !== 'ended') return false;
+  const all = sonarrSeasons(series).filter((s) => s.season > 0);
+  if (all.some((s) => s.monitored && s.nextAiring)) return false;
+  const last = Math.max(...seasons);
+  const cleaned = cleanedSeasons(ctx, titleId);
+  if (rule.nextSeason.enabled && all.some((s) => s.season > last && s.total > 0 && !cleaned.has(s.season))) return false;
+  return nothingLeft(ctx, titleId, series, new Set(seasons), false);
+}
+
 /** Whether a gate's condition holds; `gone` when the show left Sonarr, `unknown` when Sonarr cannot be read. */
-async function gate(ctx: AppContext, condition: 'series_ended' | 'no_files_left', c: CandidateRow): Promise<'yes' | 'no' | 'gone' | 'unknown'> {
+async function gate(ctx: AppContext, condition: 'series_ended' | 'no_files_left', c: CandidateRow, down: Set<Service>): Promise<'yes' | 'no' | 'gone' | 'unknown'> {
+  if (down.has('sonarr')) return 'unknown';
   let series;
   try {
     series = (await sonarrSeries(ctx, c)).series;
-  } catch {
+  } catch (err) {
+    if (unreachable(err)) {
+      down.add('sonarr');
+      ctx.integrations.markError('sonarr', err);
+    }
     return 'unknown';
   }
   if (!series) return 'gone';
   if (condition === 'series_ended') return series.status === 'ended' ? 'yes' : 'no';
-  const seasons = sonarrSeasons(series).filter((s) => s.season > 0);
-  if (!seasons.every((s) => s.files === 0)) return 'no';
-  // Seasons the Janitor deleted itself are done, even when the step left them monitored.
-  const cleaned = new Set(
-    (ctx.db.prepare('SELECT season FROM janitor_candidates WHERE title_id = ? AND acted = 1 AND dry_run = 0').all(c.title_id) as { season: number }[]).map((r) => r.season),
-  );
-  // A monitored season with aired episodes but no files has not been downloaded yet: still to come.
-  if (seasons.some((s) => s.season !== c.season && s.monitored && s.episodes > 0 && !cleaned.has(s.season))) return 'no';
-  // A season added to a request is still to come (maybe not downloaded yet) until the Janitor deleted it.
-  const pending = ctx.db
-    .prepare(
-      `SELECT 1 FROM janitor_request_seasons s JOIN requests r ON r.id = s.request_id
-        WHERE s.title_id = ? AND s.season != ? AND r.request_status IN (2, 5)
-          AND NOT EXISTS (SELECT 1 FROM janitor_candidates c WHERE c.title_id = s.title_id AND c.season = s.season AND c.acted = 1 AND c.dry_run = 0)
-        LIMIT 1`,
-    )
-    .get(c.title_id, c.season);
-  return pending ? 'no' : 'yes';
+  // A whole show's own seasons go with the show (their files may still be there).
+  const whole = wholeShowSeasons(c, parseJson<CandidateContext>(c.context, {}));
+  return nothingLeft(ctx, c.title_id, series, new Set(whole ?? [c.season]), !whole) ? 'yes' : 'no';
 }

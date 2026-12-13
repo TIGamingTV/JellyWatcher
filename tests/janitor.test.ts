@@ -253,23 +253,32 @@ describe('Janitor (JW_JANITOR=1) against mocked Seerr, Jellyfin, Sonarr, Radarr 
     [s1] = (await sev()).filter((c) => c.season === 1);
     expect(s1).toMatchObject({ state: 'done' }); // ended, but season 2 still has files: stop here
 
-    // Approved right after the warning: it runs on schedule without stopping.
+    // Season 1 is done now, so nothing of the ended show is left to watch: season 2's cleanup (not
+    // started yet) gives way to one for the whole show.
     await run(8);
-    s2 = (await sev()).find((c) => c.season === 2);
-    expect(s2).toMatchObject({ state: 'waiting', needsApproval: true, approvalAsked: true });
-    expect((await admin.post(`/api/admin/janitor/candidates/${s2.id}/approve`)).status).toBe(200);
+    expect((await sev()).find((c) => c.season === 2)).toBeUndefined();
+    let whole = (await sev()).find((c) => c.season === -1);
+    expect(whole).toMatchObject({ label: 'Severance · Whole show', wholeShow: [1, 2] });
+    // Approved right after the warning: it runs on schedule without stopping.
+    expect(whole).toMatchObject({ state: 'waiting', needsApproval: true, approvalAsked: true });
+    expect(mocks.state.haNotifications.at(-1)!.message).toMatch(/^Severance will be deleted on .+\. Approve or keep it in JellyWatcher\.$/);
+    expect((await admin.post(`/api/admin/janitor/candidates/${whole.id}/approve`)).status).toBe(200);
     await settle(ctx);
-    s2 = (await sev()).find((c) => c.season === 2);
-    expect(s2).toMatchObject({ state: 'waiting', needsApproval: false });
-    expect(s2.approvedAt).toBeTruthy();
+    whole = (await sev()).find((c) => c.season === -1);
+    expect(whole).toMatchObject({ state: 'waiting', needsApproval: false });
+    expect(whole.approvedAt).toBeTruthy();
     await run(11.1);
-    s2 = (await sev()).find((c) => c.season === 2);
-    expect(s2).toMatchObject({ state: 'done', acted: true });
+    whole = (await sev()).find((c) => c.season === -1);
+    expect(whole).toMatchObject({ state: 'done', acted: true });
     expect(mocks.state.sonarrSeriesDeleted).toBe(true);
     expect(mocks.state.sonarrCalls.find((c) => c.method === 'DELETE' && c.path.startsWith('/series/42'))!.path).toBe('/series/42?deleteFiles=true&addImportListExclusion=false');
+    // The show went in one go: season 2's files were not deleted one by one first.
+    expect(mocks.state.sonarrCalls.filter((c) => c.method === 'DELETE' && c.path.startsWith('/episodefile/2'))).toHaveLength(0);
     expect(mocks.state.seerrCalls.filter((x) => x.method === 'DELETE').map((x) => x.path)).toEqual(['/request/500', '/request/501']);
-    const steps = (await log()).filter((e) => e.titleId === sevId && e.outcome === 'ok').map((e) => `${e.season}:${e.step}`);
-    expect(steps.reverse()).toEqual(['1:notify', '1:sonarr_delete_season', '2:notify', '2:sonarr_delete_season', '2:sonarr_delete_series', '2:seerr_delete_request']);
+    const steps = (await log()).filter((e) => e.titleId === sevId && e.outcome !== 'info').map((e) => `${e.season}:${e.step}:${e.outcome}`);
+    expect(steps.reverse()).toEqual(['1:notify:ok', '1:sonarr_delete_season:ok', '-1:notify:ok', '-1:sonarr_delete_season:skipped', '-1:sonarr_delete_series:ok', '-1:seerr_delete_request:ok']);
+    const cancelled = (await log()).find((e) => e.titleId === sevId && e.step === 'cancel' && e.season === 2);
+    expect(cancelled.message).toBe('Nothing of the show is left to watch: it is cleaned up as a whole instead.');
   });
 
   it('keeps a candidate on request, and pauses everything with the kill switch', async () => {
@@ -414,11 +423,15 @@ describe('Janitor next season: a request for season 1 follows the requester to s
     mocks.state.sonarrFiles.push(...Array.from({ length: 10 }, (_, i) => ({ id: 300 + i, seasonNumber: 2, size: 1024 ** 3 })));
     ctx.watches.mark(adminId, sevId, { season: 2 }, at(12).toISOString());
     await run(12);
-    expect((await sev()).find((c) => c.season === 2)).toMatchObject({ state: 'waiting' });
+    // Nothing of the ended show is left to watch: one cleanup for the whole show.
+    expect((await sev()).find((c) => c.season === 2)).toBeUndefined();
+    expect((await sev()).find((c) => c.season === -1)).toMatchObject({ state: 'waiting', wholeShow: [1, 2], label: 'Severance · Whole show' });
     await run(20);
     await run(23.1);
-    expect((await sev()).find((c) => c.season === 2)).toMatchObject({ state: 'done', acted: true });
+    expect((await sev()).find((c) => c.season === -1)).toMatchObject({ state: 'done', acted: true });
     expect(mocks.state.sonarrSeriesDeleted).toBe(true);
+    // Deleted in one go: season 2's files were not deleted one by one first.
+    expect(mocks.state.sonarrCalls.filter((c) => c.method === 'DELETE' && c.path.startsWith('/episodefile/3'))).toHaveLength(0);
     expect(mocks.state.seerrCalls.filter((x) => x.method === 'DELETE').map((x) => x.path)).toEqual(['/request/601']);
   });
 });

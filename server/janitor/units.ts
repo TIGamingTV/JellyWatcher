@@ -18,6 +18,8 @@ export interface ArrSnapshot {
   sonarr: { byTvdb: Map<number, SonarrSeries>; byTmdb: Map<number, SonarrSeries> } | null;
   radarr: Map<number, RadarrMovie> | null;
   errors: string[];
+  /** Of those that failed, the ones that could not be reached at all (down or restarting). */
+  unreachable?: ('sonarr' | 'radarr')[];
 }
 
 export function arrIndex(series: SonarrSeries[] | null, movies: RadarrMovie[] | null, errors: string[] = []): ArrSnapshot {

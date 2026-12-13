@@ -194,7 +194,34 @@ same step.
   → continue only if the show has ended (else check daily) → continue only if no files are left
   (else stop) → delete the show in Sonarr → delete the request. A continuing show keeps its request,
   so new seasons still arrive; once the show ends and the last season is gone, the show and the
-  request go too.
+  request go too. An ended show with nothing left to watch goes [as a whole](#shows-with-nothing-left-to-watch).
+
+### Shows with nothing left to watch
+
+Rules by season whose *Delete season in Sonarr* is followed by *Delete show in Sonarr* (with only
+*Continue only if…* steps between them, as in *Watched seasons*) handle a finished show in one go
+instead of season by season. A show is finished when:
+
+- every season of it in Jellyfin is ready (everyone needed watched it), none of them is kept, and
+  every other requested season is gone from Jellyfin;
+- Sonarr has no files of any other season, no monitored season with aired episodes still to
+  download or episodes still to air, and no season added to a request is still to come (seasons the
+  Janitor deleted itself aside);
+- the conditions between the two deletions hold now (e.g. *the show has ended in Sonarr*);
+- with *Monitor the next season* on, Sonarr knows no later season the requester could move on to.
+
+Such a show gets **one cleanup for the whole show** (*Severance · Whole show* in the Overview and
+the preview): one warning, one Discord post, one approval. When it reaches *Delete season in Sonarr*,
+it checks the show again: still finished, the step is skipped and the show is deleted with all its
+files in one call; otherwise its seasons' files are deleted one by one as usual and the conditions
+decide about the show. Its requests (of every season) are deleted together.
+
+Season cleanups of the show that have not started yet (only waits behind them) give way to it. One
+that already sent its warning, was approved or deleted something finishes season by season. If
+something of the show turns up again (a new season monitored, a season no longer watched by everyone
+needed), the
+whole-show cleanup is dropped unless it already deleted something, and its seasons are cleaned up one
+by one again.
 - **Finished shows:** ended shows only: wait 14 days → notify → wait 3 days → delete the show →
   delete the request.
 
@@ -212,7 +239,8 @@ Further safety nets:
   for every rule or one rule, forever or for 30, 90 or 365 days (Janitor › Kept). Its cleanups stop
   at once, also those that already deleted something; one that is running stops before its next
   deletion. Deletions that already happened stay done. Keeping one season also protects the whole
-  show: steps that delete the show (or the movie, or the title in Seerr) do not run.
+  show: steps that delete the show (or the movie, or the title in Seerr) do not run, and a cleanup of
+  the whole show stops.
 - **Delete now:** in the Overview, *Delete now* (next to *Keep*) skips a cleanup's remaining waits and
   runs it right away. It counts as your approval, its warning notifications are not sent, and the
   deletion window, the deletions-per-run limit and the fresh-data check do not apply. Keeps and
@@ -237,6 +265,15 @@ Further safety nets:
   they start over from the first step (what they deleted counts as already gone).
 - **Failures** are retried after 15, 30, 60, 120 minutes; after 5 failed attempts the cleanup stops
   (Overview › Problems › Retry) and you get a notification. “Already gone” (404) counts as done.
+- **Sonarr, Radarr or Seerr out of reach** (no connection, no answer in time, or 502, 503 or 504
+  while it restarts or behind a proxy) is not a failure: the step waits for it and is tried again on
+  each run, however long it takes, without using up the attempts. The log says so once per outage
+  and the cleanup shows it in the Overview. Once one step finds a service unreachable, other cleanups
+  in the same run wait for it without trying. A season deleted halfway counts as deleted (it is no
+  longer dropped, and the space freed counts); the rest of its files follow once the service is back.
+- **Incomplete data:** while Sonarr (for show rules) or Radarr (for movie rules) cannot be read at the
+  start of a run, those rules start no new cleanups and drop none, and requesters are not caught up
+  with the seasons they moved on to; everything continues once it can be read again.
 
 Every step, dry run or not, is written to **Janitor › Log** (kept for a year).
 
@@ -248,8 +285,10 @@ sync, when you save or turn on a rule, and with **Run Now** (also in Settings �
 1. Read every Sonarr series and Radarr movie once (only for the kinds of rules that are on).
 2. For each rule, top to bottom: build its units from Seerr requests, skip titles an earlier rule
    matched, kept titles, titles not in Jellyfin and incomplete seasons, then check who has watched
-   them. Ready units get a cleanup; cleanups that are no longer ready are dropped unless they already
-   deleted something (kept ones are dropped either way).
+   them. Finished shows become one unit (see [above](#shows-with-nothing-left-to-watch)). Ready
+   units get a cleanup; cleanups that are no longer ready are dropped unless they already deleted
+   something (kept ones are dropped either way). Rules whose Sonarr or Radarr could not be read skip
+   this step.
 3. Unless paused, monitor next seasons for requesters close to the end of one, let watchlists with
    automatic requesting request what comes next, then run every cleanup that is due: its steps until a wait, an approval, a gate that
    says stop or wait, the end, or a failure. Each cleanup and its rule are read again just before it

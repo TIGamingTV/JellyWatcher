@@ -6,7 +6,7 @@ import { nowIso, parseJson } from '../db/index.js';
 import { ApiError, errorMessage } from '../http/errors.js';
 import { IdParam, parse } from '../http/validate.js';
 import { scrub } from '../logger.js';
-import { approvalAhead, deleteNowBlocker, previewRules } from '../janitor/engine.js';
+import { approvalAhead, deleteNowBlocker, previewRules, wholeShowSeasons } from '../janitor/engine.js';
 import { syncDiscordMessages } from '../janitor/discord.js';
 import { notifyAdmin } from '../janitor/notify.js';
 import { RuleInputSchema } from '../janitor/schema.js';
@@ -48,7 +48,9 @@ export function candidateView(ctx: AppContext, c: CandidateRow, rules: Map<numbe
     mediaType: info?.mediaType ?? null,
     posterUrl: info?.posterUrl ?? null,
     season: c.season,
-    label: unitLabel(info?.title ?? ctxt.title ?? `Title ${c.title_id}`, c.season),
+    label: wholeShowSeasons(c, ctxt) ? `${info?.title ?? ctxt.title ?? `Title ${c.title_id}`} · Whole show` : unitLabel(info?.title ?? ctxt.title ?? `Title ${c.title_id}`, c.season),
+    /** Season rules: a whole show with nothing left to watch, cleaned up in one go (these seasons). */
+    wholeShow: wholeShowSeasons(c, ctxt),
     state: c.state,
     stepIndex: c.step_index,
     stepCount: rule?.steps.length ?? 0,
@@ -219,7 +221,7 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
       rules = [{ ...input, id, position: 0, createdAt: nowIso(), updatedAt: nowIso() }];
     } else rules = store.rules().filter((r) => r.enabled);
     const res = await previewRules(ctx, rules);
-    const rows = res.rows.map((r) => ({ ...r, label: unitLabel(r.title, r.season), posterUrl: titleInfo(ctx, r.titleId)?.posterUrl ?? null }));
+    const rows = res.rows.map((r) => ({ ...r, label: r.wholeShow ? `${r.title} · Whole show` : unitLabel(r.title, r.season), posterUrl: titleInfo(ctx, r.titleId)?.posterUrl ?? null }));
     return { rows, errors: res.errors };
   });
 
@@ -350,9 +352,10 @@ export async function janitorRoutes(app: FastifyInstance, { ctx }: AppDeps) {
     if (body.ruleId && !store.rule(body.ruleId)) throw new ApiError(404, 'not_found', 'Rule not found.');
     const id = store.addExclusion({ titleId: body.titleId, season: body.season, ruleId: body.ruleId, until: body.days ? new Date(Date.now() + body.days * 86400_000).toISOString() : null, reason: body.reason || null, userId: u.id });
     // Cleanups of what is now kept stop right away (deletions already done stay done). One running
-    // right now stops before its next deletion.
+    // right now stops before its next deletion. Keeping a season also keeps the whole show (cleanups
+    // of the whole title stop too).
     const stopped = ctx.db
-      .prepare(`DELETE FROM janitor_candidates WHERE title_id = ? AND (? = -1 OR season = ?) AND (? IS NULL OR rule_id = ?) AND state != 'running' AND (acted = 0 OR state != 'done')`)
+      .prepare(`DELETE FROM janitor_candidates WHERE title_id = ? AND (? = -1 OR season = ? OR season = -1) AND (? IS NULL OR rule_id = ?) AND state != 'running' AND (acted = 0 OR state != 'done')`)
       .run(body.titleId, body.season, body.season, body.ruleId, body.ruleId).changes;
     if (stopped) void syncDiscordMessages(ctx);
     return { id, stopped };

@@ -115,12 +115,22 @@ export class SonarrClient {
     await this.http.post('/command', { name: 'SeasonSearch', seriesId, seasonNumber: season });
   }
 
-  /** Deletes the files of one season. Returns the bytes freed. Files already gone count as done. */
+  /**
+   * Deletes the files of one season. Returns the bytes freed. Files already gone count as done. When
+   * it stops halfway (e.g. Sonarr goes down), the error carries `partial`: what was deleted before.
+   */
   async deleteSeasonFiles(seriesId: number, season: number): Promise<{ files: number; bytes: number }> {
     const files = (await this.episodeFiles(seriesId)).filter((f) => f.seasonNumber === season);
+    let done = 0;
     let bytes = 0;
     for (const f of files) {
-      await this.http.delete(`/episodefile/${f.id}`, undefined, { acceptStatus: [404] });
+      try {
+        await this.http.delete(`/episodefile/${f.id}`, undefined, { acceptStatus: [404] });
+      } catch (err) {
+        if (done > 0 && err instanceof Error) Object.assign(err, { partial: { files: done, bytes } });
+        throw err;
+      }
+      done++;
       bytes += f.size ?? 0;
     }
     return { files: files.length, bytes };

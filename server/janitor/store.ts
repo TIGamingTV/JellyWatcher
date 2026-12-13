@@ -34,6 +34,8 @@ export interface CandidateContext {
   parked?: string | null;
   /** An administrator pressed "Delete now": waits and warnings are skipped, the deletion window and limit do not apply. */
   deleteNow?: boolean;
+  /** Season rules, a cleanup of the whole show (season -1): the seasons it stands for, nothing of the show being left to watch. */
+  seasons?: number[];
 }
 
 export interface CandidateRow {

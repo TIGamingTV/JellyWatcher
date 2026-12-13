@@ -473,7 +473,7 @@ function CandidateRow({ c, children }: { c: CandidateView; children: ReactNode }
           {size(c.sizeBytes) && ` · ${size(c.sizeBytes)}`}
         </div>
         {when && <div className="row-sub">{when}</div>}
-        {c.lastError && !c.parked && <div className="row-sub" style={{ color: 'var(--red)' }}>{c.state === 'failed' ? 'Stopped after repeated failures: ' : `Attempt ${c.attempts} failed: `}{c.lastError}</div>}
+        {c.lastError && !c.parked && <div className="row-sub" style={{ color: 'var(--red)' }}>{c.state === 'failed' ? 'Stopped after repeated failures: ' : c.attempts > 0 ? `Attempt ${c.attempts} failed: ` : ''}{c.lastError}</div>}
         {!c.ruleEnabled && <div className="row-sub" style={{ color: 'var(--orange)' }}>Its rule is turned off, so it waits.</div>}
       </div>
       <div className="inline" style={{ flexWrap: 'nowrap' }}>{children}</div>
