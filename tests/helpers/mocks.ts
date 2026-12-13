@@ -59,9 +59,14 @@ export interface MockState {
   /** Jellyfin: Alice's series-level user data for Severance (Played once every episode in the library is). */
   sevUserData: Record<string, unknown>;
   sonarrSeriesDeleted: boolean;
+  /** Sonarr cannot be reached at all (connection refused), or becomes so after this many more episode file deletions. */
+  sonarrUnreachable: boolean;
+  sonarrDropAfterDeletes: number | null;
   sonarrCalls: { method: string; path: string; body?: unknown }[];
   radarrMovies: { id: number; title: string; tmdbId: number; hasFile: boolean; sizeOnDisk: number }[];
   radarrDown: boolean;
+  /** Radarr cannot be reached at all (connection refused). */
+  radarrUnreachable: boolean;
   radarrCalls: { method: string; path: string }[];
   haNotifications: { service: string; title: string; message: string; data?: unknown }[];
   /** Discord: messages by id, interaction answers, whether the bot is public, servers it is in. */
@@ -117,9 +122,12 @@ export function createMocks() {
     sevEpisodes: [...Array.from({ length: 9 }, (_, i) => sevEpisode(1, i + 1, true)), ...Array.from({ length: 10 }, (_, i) => sevEpisode(2, i + 1, false))],
     sevUserData: { Played: false, UnplayedItemCount: 10, PlayedPercentage: 47 },
     sonarrSeriesDeleted: false,
+    sonarrUnreachable: false,
+    sonarrDropAfterDeletes: null,
     sonarrCalls: [],
     radarrMovies: [{ id: 7, title: 'Heat', tmdbId: 949, hasFile: true, sizeOnDisk: 20 * GB }],
     radarrDown: false,
+    radarrUnreachable: false,
     radarrCalls: [],
     haNotifications: [],
     discordMessages: new Map(),
@@ -353,6 +361,7 @@ export function createMocks() {
     if (url.origin === SONARR.url) {
       const p = url.pathname.replace('/api/v3', '');
       state.sonarrCalls.push({ method, path: p + url.search, body });
+      if (state.sonarrUnreachable) throw new TypeError('fetch failed');
       if (headers.get('x-api-key') !== SONARR.key) return json({ message: 'Unauthorized' }, 401);
       const series = () => {
         const seasons = Object.keys(state.sonarrSeasonCounts).map(Number).map((n) => {
@@ -396,6 +405,10 @@ export function createMocks() {
       if (p === '/episodefile' && method === 'GET') return json(url.searchParams.get('seriesId') === '42' && !state.sonarrSeriesDeleted ? state.sonarrFiles : []);
       const ef = p.match(/^\/episodefile\/(\d+)$/);
       if (ef && method === 'DELETE') {
+        if (state.sonarrDropAfterDeletes !== null && state.sonarrDropAfterDeletes-- <= 0) {
+          state.sonarrUnreachable = true;
+          throw new TypeError('fetch failed');
+        }
         const before = state.sonarrFiles.length;
         state.sonarrFiles = state.sonarrFiles.filter((f) => f.id !== Number(ef[1]));
         return before === state.sonarrFiles.length ? json({ message: 'NotFound' }, 404) : json({});
@@ -407,6 +420,7 @@ export function createMocks() {
     if (url.origin === RADARR.url) {
       const p = url.pathname.replace('/api/v3', '');
       state.radarrCalls.push({ method, path: p + url.search });
+      if (state.radarrUnreachable) throw new TypeError('fetch failed');
       if (state.radarrDown) return new Response('down', { status: 500 });
       if (headers.get('x-api-key') !== RADARR.key) return json({ message: 'Unauthorized' }, 401);
       if (p === '/system/status') return json({ appName: 'Radarr', instanceName: 'Radarr', version: '5.14.0' });
